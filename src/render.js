@@ -1,0 +1,243 @@
+// Scene, toy-like materials, track meshes, car model.
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { TRACK_W, CELL, BASE_Y, STEP_H, buildPath } from './track.js';
+
+export function makeRenderer(canvas) {
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.NeutralToneMapping; renderer.toneMappingExposure = 0.95;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  return renderer;
+}
+
+export function makeWorld(renderer) {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x8fd3ff);
+  scene.fog = new THREE.Fog(0x8fd3ff, 60, 160);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture; scene.environmentIntensity = 0.45;
+
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x88aaff, 0.8); scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xffffff, 1.9);
+  sun.position.set(30, 50, 20); sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  const sc = sun.shadow.camera; sc.left = -60; sc.right = 60; sc.top = 60; sc.bottom = -60; sc.far = 150;
+  scene.add(sun); scene.add(sun.target);
+
+  // playroom floor: soft checker "play mat"
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#5cc76a'; g.fillRect(0, 0, 256, 256);
+  g.fillStyle = '#52b85f'; g.fillRect(0, 0, 128, 128); g.fillRect(128, 128, 128, 128);
+  g.strokeStyle = 'rgba(255,255,255,0.35)'; g.lineWidth = 3; g.strokeRect(1, 1, 254, 254);
+  const tex = new THREE.CanvasTexture(cv); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(50, 50);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95 }));
+  floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+
+  // a few toy blocks for scale and colour
+  const blockCols = [0xff5a5f, 0xffd23f, 0x3fa7ff, 0xb06bff];
+  for (let k = 0; k < 18; k++) {
+    const sz = 1.5 + Math.random() * 2.5;
+    const m = new THREE.Mesh(new THREE.BoxGeometry(sz, sz, sz), new THREE.MeshStandardMaterial({ color: blockCols[k % 4], roughness: 0.4 }));
+    const a = Math.random() * Math.PI * 2, r = 45 + Math.random() * 40;
+    m.position.set(Math.cos(a) * r, sz / 2, Math.sin(a) * r); m.rotation.y = Math.random() * 3;
+    m.castShadow = true; m.receiveShadow = true; scene.add(m);
+  }
+  const grid = new THREE.GridHelper(CELL * 30, 30, 0xffffff, 0xffffff);
+  grid.material.transparent = true; grid.material.opacity = 0.35; grid.position.set(CELL / 2, 0.02, CELL / 2);
+  scene.add(grid);
+  return { scene, sun, grid, floor };
+}
+
+// --- track meshes ----------------------------------------------------------
+const MAT = {
+  road: new THREE.MeshStandardMaterial({ color: 0xff6a00, roughness: 0.45, metalness: 0.0 }),
+  rail: new THREE.MeshStandardMaterial({ color: 0xff9a3c, roughness: 0.3 }),
+  boost: new THREE.MeshStandardMaterial({ color: 0x29e3ff, emissive: 0x0a8fb0, emissiveIntensity: 0.6, roughness: 0.3 }),
+  loop: new THREE.MeshStandardMaterial({ color: 0xff6a00, roughness: 0.35, side: THREE.DoubleSide }),
+  pillar: new THREE.MeshStandardMaterial({ color: 0x3355ff, roughness: 0.5 }),
+  gate: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 }),
+  ghostOk: new THREE.MeshBasicMaterial({ color: 0xfff25a, transparent: true, opacity: 0.7, depthWrite: false }),
+  ghostBad: new THREE.MeshBasicMaterial({ color: 0xff2244, transparent: true, opacity: 0.8, depthWrite: false }),
+};
+function checkerMat() {
+  const cv = document.createElement('canvas'); cv.width = 64; cv.height = 64;
+  const g = cv.getContext('2d');
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { g.fillStyle = (x + y) % 2 ? '#111' : '#fff'; g.fillRect(x * 8, y * 8, 8, 8); }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.NearestFilter;
+  return new THREE.MeshStandardMaterial({ map: t, roughness: 0.5 });
+}
+MAT.finish = checkerMat();
+
+// Sweep a U-shaped road profile along path samples [i0, i1].
+function sweep(S, i0, i1, mat, { rails = true, thick = 0.12, lift = 0, widen = 0 } = {}) {
+  const w = TRACK_W / 2 + widen, rh = 0.22;
+  // profile in (side, up)
+  const prof = rails
+    ? [[-w - 0.08, rh], [-w - 0.08, -thick], [w + 0.08, -thick], [w + 0.08, rh], [w, rh], [w, 0], [-w, 0], [-w, rh]]
+    : [[-w, 0], [w, 0], [w, -thick], [-w, -thick]];
+  const P = prof.length, pos = [], uv = [], idx = [];
+  const count = i1 - i0 + 1;
+  for (let i = i0; i <= i1; i++) {
+    const p = S.pos[i], u = S.up[i], sd = S.side[i];
+    for (let k = 0; k < P; k++) {
+      const [a, b0] = prof[k], b = b0 + lift;
+      pos.push(p.x + sd.x * a + u.x * b, p.y + sd.y * a + u.y * b, p.z + sd.z * a + u.z * b);
+      uv.push(k / (P - 1), (i - i0) * S.ds / TRACK_W);
+    }
+  }
+  for (let r = 0; r < count - 1; r++) for (let k = 0; k < P; k++) {
+    const k2 = (k + 1) % P; if (!rails && false) continue;
+    const a = r * P + k, b = r * P + k2, c = (r + 1) * P + k, d = (r + 1) * P + k2;
+    idx.push(a, c, b, b, c, d);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx); geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, mat); m.castShadow = true; m.receiveShadow = true;
+  return m;
+}
+
+function gate(p, t, color, label) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.4 });
+  const postGeo = new THREE.BoxGeometry(0.2, 2.2, 0.2);
+  const side = new THREE.Vector3().crossVectors(t, new THREE.Vector3(0, 1, 0)).normalize();
+  for (const sg of [-1, 1]) {
+    const post = new THREE.Mesh(postGeo, mat); post.castShadow = true;
+    post.position.copy(p).addScaledVector(side, sg * (TRACK_W / 2 + 0.3)); post.position.y += 1.1; g.add(post);
+  }
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W + 0.9, 0.5, 0.15), label === 'finish' ? MAT.finish : mat);
+  bar.position.copy(p); bar.position.y += 2.2; bar.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, new THREE.Vector3(0, 1, 0), t.clone().negate()));
+  bar.castShadow = true; g.add(bar);
+  return g;
+}
+
+export function buildTrackMesh(S) {
+  const group = new THREE.Group();
+  // split into runs by material
+  const matOf = (i) => {
+    if (S.gap[i]) return null;
+    const t = S.types[S.piece[i]];
+    if (t === 'booster') return 'boost';
+    if (t === 'loop') return 'loop';
+    return 'road';
+  };
+  let i0 = 0, cur = matOf(0);
+  for (let i = 1; i <= S.n; i++) {
+    const m = i < S.n ? matOf(i) : '__end';
+    if (m !== cur) {
+      if (cur) group.add(sweep(S, i0, Math.min(S.n - 1, i), MAT[cur]));
+      i0 = i; cur = m;
+    }
+  }
+  // finish strip, booster chevrons, start/finish gates, pillars
+  S.placed.forEach((pc, pi) => {
+    const a = S.pieceStart[pi], b = S.pieceStart[pi + 1] ?? S.n - 1;
+    if (pc.type === 'finish') {
+      const k = Math.floor((a + b) / 2);
+      const strip = sweep(S, Math.max(a, k - 5), Math.min(b, k + 5), MAT.finish, { rails: false, thick: -0.01 });
+      group.add(strip); group.add(gate(S.pos[k], S.tan[k], 0x111111, 'finish'));
+    }
+    if (pc.type === 'start') group.add(gate(S.pos[a + 4], S.tan[a + 4], 0x2a9df4, 'start'));
+    if (pc.type === 'booster') {
+      const k = Math.floor((a + b) / 2);
+      const arch = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.16, 8, 20, Math.PI), MAT.boost);
+      arch.position.copy(S.pos[k]); arch.lookAt(S.pos[k].clone().add(S.tan[k])); group.add(arch);
+      for (let c = -1; c <= 1; c++) {
+        const ch = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.5, 3), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+        const kk = k + c * 10; ch.position.copy(S.pos[kk]).addScaledVector(S.up[kk], 0.03);
+        ch.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(S.side[kk], S.tan[kk], S.up[kk]));
+        ch.scale.set(1, 1, 0.12); group.add(ch);
+      }
+    }
+    if (pc.type === 'loop') {
+      // support stand for the loop
+      const k = S.pieceStart[pi] + Math.floor((b - a) * 0.5);
+      const top = S.pos[k];
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, top.y), MAT.pillar);
+      base.position.set(top.x, top.y / 2, top.z); base.castShadow = true; group.add(base);
+    }
+  });
+  // pillars every few samples where track is raised (not on loops)
+  for (let i = 0; i < S.n; i += Math.round(CELL / S.ds)) {
+    const p = S.pos[i];
+    if (S.gap[i] || S.loop[i] || p.y < BASE_Y + 0.5) continue;
+    const h = p.y - 0.12;
+    const pil = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, h, 10), MAT.pillar);
+    pil.position.set(p.x, h / 2, p.z); pil.castShadow = true; group.add(pil);
+  }
+  // little feet under ground-level track
+  return group;
+}
+
+// Translucent preview of the piece at `idx` in the (hypothetical) piece list `types`.
+export function buildGhost(types, idx, ok) {
+  try {
+    const S = buildPath(types, 0.15);
+    const a = S.pieceStart[idx];
+    if (a === undefined) return null;
+    const b = idx + 1 < types.length && S.pieceStart[idx + 1] !== undefined ? S.pieceStart[idx + 1] : S.n - 1;
+    const m = sweep(S, Math.max(0, a - 1), b, ok ? MAT.ghostOk : MAT.ghostBad, { rails: false, thick: 0.1, lift: 0.14, widen: 0.1 });
+    m.castShadow = false; m.receiveShadow = false; m.renderOrder = 6;
+    return m;
+  } catch (e) { return null; }
+}
+
+// Highlight for the selected piece: pulsing cyan ribbon + bobbing arrow marker.
+export function buildHighlight(S, idx) {
+  const a = S.pieceStart[idx];
+  if (a === undefined) return null;
+  const b = idx + 1 < S.types.length && S.pieceStart[idx + 1] !== undefined ? S.pieceStart[idx + 1] : S.n - 1;
+  const mat = new THREE.MeshBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.7, depthWrite: false });
+  const g = new THREE.Group();
+  const ribbon = sweep(S, a, Math.min(S.n - 1, b + 1), mat, { rails: false, thick: 0.05, lift: 0.07, widen: 0.12 });
+  ribbon.castShadow = false; ribbon.receiveShadow = false; ribbon.renderOrder = 4; g.add(ribbon);
+  const k = Math.floor((a + b) / 2), p = S.pos[k];
+  const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.9, 4), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  arrow.rotation.x = Math.PI; arrow.scale.setScalar(1.9); arrow.position.set(p.x, p.y + 4.2, p.z); arrow.userData.baseY = p.y + 4.2;
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.09, 8, 20), new THREE.MeshBasicMaterial({ color: 0x00e5ff }));
+  ring.rotation.x = Math.PI / 2; ring.scale.setScalar(1.8); ring.position.set(p.x, p.y + 3.0, p.z);
+  g.add(arrow); g.add(ring);
+  g.userData = { mat, arrow };
+  return g;
+}
+
+// --- the car: chunky die-cast toy -------------------------------------------
+export function buildCar(color = 0xe8202a) {
+  const car = new THREE.Group();
+  const paint = new THREE.MeshPhysicalMaterial({ color, metalness: 0.6, roughness: 0.22, clearcoat: 1, clearcoatRoughness: 0.08 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x15151c, roughness: 0.6 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 1, roughness: 0.12 });
+  const glass = new THREE.MeshPhysicalMaterial({ color: 0x223355, metalness: 0.2, roughness: 0.05, transmission: 0, opacity: 0.9 });
+  const stripe = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.22, 1.5), paint); body.position.y = 0.26; car.add(body);
+  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.14, 0.4), paint); nose.position.set(0, 0.22, -0.88); car.add(nose);
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.2, 0.62), glass); cab.position.set(0, 0.46, 0.08); car.add(cab);
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.05, 0.5), paint); roof.position.set(0, 0.57, 0.1); car.add(roof);
+  const st = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.01, 1.9), stripe); st.position.set(0, 0.375, -0.15); car.add(st);
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.05, 0.2), dark); wing.position.set(0, 0.55, 0.72); car.add(wing);
+  for (const sx of [-0.3, 0.3]) { const p = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.18, 0.08), dark); p.position.set(sx, 0.45, 0.72); car.add(p); }
+  const engine = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.3, 10), chrome);
+  engine.rotation.x = Math.PI / 2; engine.position.set(0, 0.44, 0.55); car.add(engine);
+  const wheelGeo = new THREE.CylinderGeometry(0.17, 0.17, 0.16, 18); wheelGeo.rotateZ(Math.PI / 2);
+  const hubGeo = new THREE.CylinderGeometry(0.09, 0.09, 0.17, 12); hubGeo.rotateZ(Math.PI / 2);
+  car.userData.wheels = [];
+  for (const [x, z, s] of [[-0.42, -0.55, 1], [0.42, -0.55, 1], [-0.44, 0.5, 1.15], [0.44, 0.5, 1.15]]) {
+    const w = new THREE.Group();
+    w.add(new THREE.Mesh(wheelGeo, dark)); w.add(new THREE.Mesh(hubGeo, chrome));
+    w.position.set(x, 0.17 * s, z); w.scale.setScalar(s); car.add(w); car.userData.wheels.push(w);
+  }
+  car.traverse((o) => { if (o.isMesh) { o.castShadow = true; } });
+  car.userData.paint = paint;
+  // flame-free booster glow at the back
+  const glow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.8, 10), new THREE.MeshBasicMaterial({ color: 0x5ff7ff, transparent: true, opacity: 0.85 }));
+  glow.rotation.x = -Math.PI / 2; glow.position.set(0, 0.3, 1.15); glow.visible = false; car.add(glow);
+  car.userData.glow = glow;
+  return car;
+}

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>ZoomLoop – snap-track toy car racing</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ctext y=%22.9em%22 font-size=%2290%22%3E%F0%9F%8F%8E%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="src/style.css" />
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body data-build="v2">
+<canvas id="game"></canvas>
+
+<header id="hud">
+  <div class="brand">Zoom<span>Loop</span></div>
+  <select id="levelSel" aria-label="Level"></select>
+  <div class="stats">
+    <div class="stat"><b>Level</b><span id="lvl">1</span></div>
+    <div class="stat"><b>Score</b><span id="score">0</span></div>
+    <div class="stat"><b>Time</b><span id="time">0.00</span></div>
+    <div class="stat"><b>Best</b><span id="best">–</span></div>
+  </div>
+  <div class="modes">
+    <button id="btnBuild" class="pill">🔧 Build</button>
+    <button id="btnRace" class="pill">🏁 Race</button>
+    <button id="btnRestart" class="pill hot">↻ Restart</button>
+  </div>
+</header>
+
+<div id="speedo"><span id="spd">0</span><small>km/h</small></div>
+<div id="toast"></div>
+<div id="msg"></div>
+
+<!-- Builder palette -->
+<div id="builder" class="panel hidden">
+  <div class="row selrow">
+    <span id="selInfo">Tap a track piece to select it</span>
+    <span class="seg" role="group" aria-label="Palette action">
+      <button id="modeIns" class="segb on" title="Palette inserts a piece after the selection (Q)">Insert after</button>
+      <button id="modeRep" class="segb" title="Palette replaces the selected piece (Q)">Replace</button>
+    </span>
+    <button id="btnDelete" class="tool del" disabled>🗑 Delete <kbd>Del</kbd></button>
+  </div>
+  <div class="row" id="palette"></div>
+  <div class="row tools">
+    <button id="btnUndo" class="tool">↶ Undo <kbd>Z</kbd></button>
+    <button id="btnClear" class="tool">🧹 Clear</button>
+    <button id="btnNew" class="tool">＋ New blank</button>
+    <button id="btnTest" class="tool go">▶ Test race <kbd>Enter</kbd></button>
+    <span id="buildInfo"></span>
+  </div>
+</div>
+
+<!-- Touch / mouse controls -->
+<div id="raceCtl" class="ctl hidden">
+  <button id="btnBrake" class="big brake">◀<small>Brake</small></button>
+  <button id="btnGas" class="big gas">▶<small>Gas</small></button>
+</div>
+<div id="spaceCtl" class="ctl hidden">
+  <div class="pad2">
+    <button data-a="-3" class="sm">↺<small>Angle −</small></button>
+    <button data-a="3" class="sm">↻<small>Angle +</small></button>
+    <button data-p="-0.4" class="sm">▼<small>Power −</small></button>
+    <button data-p="0.4" class="sm">▲<small>Power +</small></button>
+  </div>
+  <button id="btnLaunch" class="big gas">🚀<small>Launch / Boost</small></button>
+</div>
+
+<div id="keys"></div>
+
+<div id="result" class="hidden">
+  <div class="card">
+    <h2 id="resTitle">Finished!</h2>
+    <p id="resBody"></p>
+    <div class="row">
+      <button id="resAgain" class="pill hot">↻ Again</button>
+      <button id="resNext" class="pill">Next level ▶</button>
+      <button id="resBuild" class="pill">🔧 Build</button>
+    </div>
+  </div>
+</div>
+<div id="loading">Loading ZoomLoop…</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
