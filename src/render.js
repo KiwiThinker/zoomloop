@@ -1,7 +1,7 @@
 // Scene, toy-like materials, track meshes, car model.
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { TRACK_W, CELL, BASE_Y, STEP_H, buildPath } from './track.js';
+import { TRACK_W, CELL, BASE_Y, STEP_H, LANE, LOOP_R, buildPath } from './track.js';
 
 export function makeRenderer(canvas) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
@@ -61,6 +61,9 @@ const MAT = {
   loop: new THREE.MeshStandardMaterial({ color: 0xff6a00, roughness: 0.35, side: THREE.DoubleSide }),
   pillar: new THREE.MeshStandardMaterial({ color: 0x3355ff, roughness: 0.5 }),
   gate: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 }),
+  divider: new THREE.MeshStandardMaterial({ color: 0xffd23f, roughness: 0.4 }),
+  splitSign: new THREE.MeshStandardMaterial({ color: 0x2a9df4, roughness: 0.4 }),
+  mergeSign: new THREE.MeshStandardMaterial({ color: 0xb06bff, roughness: 0.4 }),
   ghostOk: new THREE.MeshBasicMaterial({ color: 0xfff25a, transparent: true, opacity: 0.7, depthWrite: false }),
   ghostBad: new THREE.MeshBasicMaterial({ color: 0xff2244, transparent: true, opacity: 0.8, depthWrite: false }),
 };
@@ -74,7 +77,8 @@ function checkerMat() {
 MAT.finish = checkerMat();
 
 // Sweep a U-shaped road profile along path samples [i0, i1].
-function sweep(S, i0, i1, mat, { rails = true, thick = 0.12, lift = 0, widen = 0 } = {}) {
+// `off(i)` (optional) shifts the profile sideways, used for the twin lanes after a Split.
+function sweep(S, i0, i1, mat, { rails = true, thick = 0.12, lift = 0, widen = 0, off = null } = {}) {
   const w = TRACK_W / 2 + widen, rh = 0.22;
   // profile in (side, up)
   const prof = rails
@@ -83,9 +87,9 @@ function sweep(S, i0, i1, mat, { rails = true, thick = 0.12, lift = 0, widen = 0
   const P = prof.length, pos = [], uv = [], idx = [];
   const count = i1 - i0 + 1;
   for (let i = i0; i <= i1; i++) {
-    const p = S.pos[i], u = S.up[i], sd = S.side[i];
+    const p = S.pos[i], u = S.up[i], sd = S.side[i], o = off ? off(i) : 0;
     for (let k = 0; k < P; k++) {
-      const [a, b0] = prof[k], b = b0 + lift;
+      const [a0, b0] = prof[k], a = a0 + o, b = b0 + lift;
       pos.push(p.x + sd.x * a + u.x * b, p.y + sd.y * a + u.y * b, p.z + sd.z * a + u.z * b);
       uv.push(k / (P - 1), (i - i0) * S.ds / TRACK_W);
     }
@@ -118,25 +122,57 @@ function gate(p, t, color, label) {
   return g;
 }
 
+const twinAt = (S, i) => S.lane[i] > 1e-3;
+// half-width of the deck at sample i (twin lanes are wider)
+const halfW = (S, i) => TRACK_W / 2 + 0.1 + LANE * S.lane[i];
+
+// Top of the highest deck that lies under world point (x, z) and below height `below`,
+// so pillars stand on a lower crossing track instead of piercing it. Ground = 0.
+export function supportBase(S, x, z, below, pad = 0.2, self = -1) {
+  let top = 0;
+  const near = Math.round(CELL * 1.2 / S.ds), m = S.n - 1;
+  for (let i = 0; i < S.n; i++) {
+    if (S.gap[i]) continue;
+    if (self >= 0) { let d = Math.abs(i - self); if (S.closed) d = Math.min(d, m - d); if (d < near) continue; } // own slope
+    const q = S.pos[i];
+    if (q.y > below - 0.9 || q.y + 0.24 <= top) continue; // must be clearly lower (≥ ~1 level)
+    const dx = q.x - x, dz = q.z - z, r = halfW(S, i) + pad;
+    if (dx * dx + dz * dz < r * r) top = q.y + 0.24; // road surface + rail height
+  }
+  return top;
+}
+function post(x, z, y0, y1, r0, r1) {
+  const h = y1 - y0; if (h < 0.08) return null;
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r0, r1, h, 10), MAT.pillar);
+  m.position.set(x, y0 + h / 2, z); m.castShadow = true; return m;
+}
+
 export function buildTrackMesh(S) {
   const group = new THREE.Group();
-  // split into runs by material
+  // split into runs by material (and single vs twin lanes)
   const matOf = (i) => {
     if (S.gap[i]) return null;
     const t = S.types[S.piece[i]];
-    if (t === 'booster') return 'boost';
+    const tw = twinAt(S, i) ? '2' : '';
+    if (t === 'booster') return 'boost' + tw;
     if (t === 'loop') return 'loop';
-    return 'road';
+    return 'road' + tw;
   };
   let i0 = 0, cur = matOf(0);
   for (let i = 1; i <= S.n; i++) {
     const m = i < S.n ? matOf(i) : '__end';
     if (m !== cur) {
-      if (cur) group.add(sweep(S, i0, Math.min(S.n - 1, i), MAT[cur]));
+      if (cur) {
+        const e = Math.min(S.n - 1, i);
+        if (cur.endsWith('2')) {
+          const mat = MAT[cur.slice(0, -1)];
+          for (const sg of [-1, 1]) group.add(sweep(S, Math.max(0, i0 - 1), e, mat, { off: (k) => sg * LANE * S.lane[k] }));
+        } else group.add(sweep(S, i0, e, MAT[cur]));
+      }
       i0 = i; cur = m;
     }
   }
-  // finish strip, booster chevrons, start/finish gates, pillars
+  // finish strip, booster chevrons, start/finish gates, split/merge markers, pillars
   S.placed.forEach((pc, pi) => {
     const a = S.pieceStart[pi], b = S.pieceStart[pi + 1] ?? S.n - 1;
     if (pc.type === 'finish') {
@@ -146,33 +182,60 @@ export function buildTrackMesh(S) {
     }
     if (pc.type === 'start') group.add(gate(S.pos[a + 4], S.tan[a + 4], 0x2a9df4, 'start'));
     if (pc.type === 'booster') {
-      const k = Math.floor((a + b) / 2);
+      const k = Math.floor((a + b) / 2), tw = S.lane[k] > 0.5;
       const arch = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.16, 8, 20, Math.PI), MAT.boost);
-      arch.position.copy(S.pos[k]); arch.lookAt(S.pos[k].clone().add(S.tan[k])); group.add(arch);
-      for (let c = -1; c <= 1; c++) {
+      arch.position.copy(S.pos[k]); arch.lookAt(S.pos[k].clone().add(S.tan[k]));
+      if (tw) arch.scale.set((LANE + 1.15) / 1.15, 1, 1);
+      group.add(arch);
+      for (const lo of tw ? [-LANE, LANE] : [0]) for (let c = -1; c <= 1; c++) {
         const ch = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.5, 3), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-        const kk = k + c * 10; ch.position.copy(S.pos[kk]).addScaledVector(S.up[kk], 0.03);
+        const kk = k + c * 10; ch.position.copy(S.pos[kk]).addScaledVector(S.up[kk], 0.03).addScaledVector(S.side[kk], lo);
         ch.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(S.side[kk], S.tan[kk], S.up[kk]));
         ch.scale.set(1, 1, 0.12); group.add(ch);
       }
     }
+    if (pc.type === 'split' || pc.type === 'merge') {
+      // yellow divider nose where the lanes part / join, plus a little lane sign
+      const k = pc.type === 'split' ? Math.floor(a + (b - a) * 0.8) : Math.floor(a + (b - a) * 0.2);
+      const t = S.tan[k], p = S.pos[k];
+      const nose = new THREE.Mesh(new THREE.ConeGeometry(0.22, 1.4, 3), MAT.divider);
+      nose.position.copy(p).addScaledVector(S.up[k], 0.12);
+      nose.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(S.side[k], pc.type === 'split' ? t.clone().negate() : t, S.up[k]));
+      nose.scale.set(1, 1, 0.25); group.add(nose);
+      const sign = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.55, 0.06), pc.type === 'split' ? MAT.splitSign : MAT.mergeSign);
+      const sp = p.clone().addScaledVector(S.up[k], 1.6);
+      sign.position.copy(sp); sign.lookAt(sp.clone().sub(t)); group.add(sign);
+      const pole = post(sp.x, sp.z, p.y, sp.y - 0.25, 0.05, 0.05); if (pole) group.add(pole);
+    }
     if (pc.type === 'loop') {
-      // support stand for the loop
-      const k = S.pieceStart[pi] + Math.floor((b - a) * 0.5);
-      const top = S.pos[k];
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, top.y), MAT.pillar);
-      base.position.set(top.x, top.y / 2, top.z); base.castShadow = true; group.add(base);
+      // loop stand: a post just outside the loop's road holding an axle at the loop centre,
+      // so it never pierces the loop deck (or a lower track under it)
+      const st = pc.state, D = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+      const [dx, dz] = D[st.dir], [sx, sz] = D[(st.dir + 1) % 4];
+      const cy = BASE_Y + st.level * STEP_H + LOOP_R, sAx = 0.8, sPost = -(TRACK_W / 2 + 0.42);
+      const fx = st.x + dx * CELL, fz = st.z + dz * CELL;
+      const px = fx + sx * sPost, pz = fz + sz * sPost;
+      const p1 = post(px, pz, supportBase(S, px, pz, cy, 0.1), cy + 0.1, 0.12, 0.16); if (p1) group.add(p1);
+      const axL = sAx - sPost;
+      const ax = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, axL, 10), MAT.pillar);
+      ax.position.set(fx + sx * (sPost + axL / 2), cy, fz + sz * (sPost + axL / 2));
+      ax.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(sx, 0, sz));
+      ax.castShadow = true; group.add(ax);
+      const hub = new THREE.Mesh(new THREE.SphereGeometry(0.2, 12, 8), MAT.divider);
+      hub.position.set(fx + sx * sAx, cy, fz + sz * sAx); group.add(hub);
     }
   });
-  // pillars every few samples where track is raised (not on loops)
-  for (let i = 0; i < S.n; i += Math.round(CELL / S.ds)) {
+  // pillars every few samples where track is raised (not on loops). Each pillar stops on top
+  // of any lower track below it, otherwise it reaches the ground.
+  const pillars = [];
+  for (let i = 0; i < S.n - (S.closed ? 1 : 0); i += Math.round(CELL / S.ds)) {
     const p = S.pos[i];
     if (S.gap[i] || S.loop[i] || p.y < BASE_Y + 0.5) continue;
-    const h = p.y - 0.12;
-    const pil = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, h, 10), MAT.pillar);
-    pil.position.set(p.x, h / 2, p.z); pil.castShadow = true; group.add(pil);
+    const topY = p.y - 0.12, base = supportBase(S, p.x, p.z, p.y, 0.2, i);
+    const pil = post(p.x, p.z, base, topY, 0.14, 0.2);
+    if (pil) { pil.userData = { pillar: true, top: topY, base, x: p.x, z: p.z }; group.add(pil); pillars.push(pil.userData); }
   }
-  // little feet under ground-level track
+  group.userData.pillars = pillars;
   return group;
 }
 
@@ -183,7 +246,8 @@ export function buildGhost(types, idx, ok) {
     const a = S.pieceStart[idx];
     if (a === undefined) return null;
     const b = idx + 1 < types.length && S.pieceStart[idx + 1] !== undefined ? S.pieceStart[idx + 1] : S.n - 1;
-    const m = sweep(S, Math.max(0, a - 1), b, ok ? MAT.ghostOk : MAT.ghostBad, { rails: false, thick: 0.1, lift: 0.14, widen: 0.1 });
+    let lw = 0; for (let i = a; i <= b; i++) lw = Math.max(lw, S.lane[i]);
+    const m = sweep(S, Math.max(0, a - 1), b, ok ? MAT.ghostOk : MAT.ghostBad, { rails: false, thick: 0.1, lift: 0.14, widen: 0.1 + LANE * lw });
     m.castShadow = false; m.receiveShadow = false; m.renderOrder = 6;
     return m;
   } catch (e) { return null; }
@@ -196,7 +260,8 @@ export function buildHighlight(S, idx) {
   const b = idx + 1 < S.types.length && S.pieceStart[idx + 1] !== undefined ? S.pieceStart[idx + 1] : S.n - 1;
   const mat = new THREE.MeshBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.7, depthWrite: false });
   const g = new THREE.Group();
-  const ribbon = sweep(S, a, Math.min(S.n - 1, b + 1), mat, { rails: false, thick: 0.05, lift: 0.07, widen: 0.12 });
+  let lw = 0; for (let i = a; i <= b; i++) lw = Math.max(lw, S.lane[i]);
+  const ribbon = sweep(S, a, Math.min(S.n - 1, b + 1), mat, { rails: false, thick: 0.05, lift: 0.07, widen: 0.12 + LANE * lw });
   ribbon.castShadow = false; ribbon.receiveShadow = false; ribbon.renderOrder = 4; g.add(ribbon);
   const k = Math.floor((a + b) / 2), p = S.pos[k];
   const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.9, 4), new THREE.MeshBasicMaterial({ color: 0xffffff }));

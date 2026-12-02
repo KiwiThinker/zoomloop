@@ -1,7 +1,7 @@
 // ZoomLoop – boot, game modes (build / race / space), input, HUD.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PIECES, PALETTE, validate, buildPath, layout } from './track.js';
+import { PIECES, PALETTE, validate, buildPath, layout, partnerOf } from './track.js';
 import { DT, makeCar, resetCar, stepCar } from './physics.js';
 import { makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildCar } from './render.js';
 import { SpaceLevel } from './space.js';
@@ -61,8 +61,8 @@ function hud() {
   $('btnRace').classList.toggle('on', G.mode === 'race' || G.mode === 'space');
 }
 const KEYS = {
-  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake<br><b>R</b> restart &nbsp; <b>B</b> build',
-  build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test',
+  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← →</b> lane at ⋎ splits<br><b>R</b> restart &nbsp; <b>B</b> build',
+  build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split <b>M</b> merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test',
   space: '<b>← →</b> launch angle &nbsp; <b>↑ ↓</b> power<br><b>Space</b> launch / boost &nbsp; <b>R</b> retry',
 };
 function showPanels() {
@@ -70,6 +70,7 @@ function showPanels() {
   $('raceCtl').classList.toggle('hidden', G.mode !== 'race');
   $('spaceCtl').classList.toggle('hidden', G.mode !== 'space');
   $('speedo').classList.toggle('hidden', G.mode !== 'race');
+  $('laneCtl').classList.toggle('hidden', !(G.mode === 'race' && G.S && G.S.hasSplit));
   $('keys').innerHTML = KEYS[G.mode];
   hud();
 }
@@ -97,10 +98,13 @@ function frameBuildCamera() {
 }
 
 // ---------- builder ----------
-PALETTE.forEach((type, k) => {
+// keyboard shortcuts: 1–8 as before, 9 = Finish, Y = Split, M = Merge
+const PIECE_KEY = { straight: '1', curveL: '2', curveR: '3', rampUp: '4', rampDown: '5', booster: '6', loop: '7', jump: '8', finish: '9', split: 'y', merge: 'm' };
+const KEY_PIECE = Object.fromEntries(Object.entries(PIECE_KEY).map(([t, k]) => [k, t]));
+PALETTE.forEach((type) => {
   const p = PIECES[type], b = document.createElement('button');
-  b.className = 'piece' + (type === 'booster' ? ' boost' : '') + (type === 'finish' ? ' fin' : '');
-  b.dataset.type = type; b.title = `${p.label} (${k + 1})`;
+  b.className = 'piece' + (type === 'booster' ? ' boost' : '') + (type === 'finish' ? ' fin' : '') + (type === 'split' || type === 'merge' ? ' twin' : '');
+  b.dataset.type = type; b.title = `${p.label} (${PIECE_KEY[type].toUpperCase()})`;
   b.innerHTML = `<span class="ic">${p.icon}</span>${p.label}`;
   b.addEventListener('pointerenter', () => { G.ghostType = type; updateGhost(); });
   b.addEventListener('click', () => addPiece(type));
@@ -128,16 +132,28 @@ function planEdit(type) {
     if (hasFin && at > n - 1) at = n - 1;
     pieces = base.slice(0, at).concat(type, base.slice(at)); idx = at; kind = 'insert';
   }
-  const v = validate(pieces);
-  return { ...v, pieces, idx, kind, reason: v.ok ? '' : v.reason };
+  let v = validate(pieces), note = '';
+  // a Split dropped into the middle of a track brings its Merge along, so the rest stays single-lane
+  if (!v.ok && type === 'split') {
+    const withMerge = pieces.slice(0, idx + 1).concat('merge', pieces.slice(idx + 1));
+    const v2 = validate(withMerge);
+    if (v2.ok) { pieces = withMerge; v = v2; note = 'Split + Merge added'; }
+  }
+  return { ...v, pieces, idx, kind, note, reason: v.ok ? '' : v.reason };
 }
 function planDelete() {
   const base = curPieces();
   if (!selValid()) return { ok: false, reason: 'Tap a piece to select it first' };
   if (G.sel === 0) return { ok: false, reason: "Start can't be deleted" };
-  const pieces = base.slice(); pieces.splice(G.sel, 1);
+  const pieces = base.slice();
+  // a Split and its Merge are deleted together (the lanes in between become a single track)
+  const mate = partnerOf(base, G.sel);
+  const gone = mate >= 0 ? [G.sel, mate].sort((a, b) => b - a) : [G.sel];
+  gone.forEach((k) => pieces.splice(k, 1));
   const v = validate(pieces);
-  return { ...v, pieces, idx: Math.min(G.sel, pieces.length - 1), reason: v.ok ? '' : 'Deleting it would make the track overlap' };
+  const first = Math.min(...gone);
+  return { ...v, pieces, pair: mate >= 0, idx: Math.min(Math.max(0, first - (mate >= 0 ? 1 : 0)), pieces.length - 1),
+    reason: v.ok ? '' : (v.reason.includes('overlap') ? 'Deleting it would make the track overlap' : v.reason) };
 }
 function errToast(txt) { toast('⛔ ' + txt, true); msg('⛔ ' + txt); sfx('bad'); }
 // Commit a new piece list. Editing a starter track copies it into "My Track".
@@ -155,13 +171,13 @@ function addPiece(type) {
   unlockAudio(); G.ghostType = type;
   const pl = planEdit(type);
   if (!pl.ok) { errToast(pl.reason); updateGhost(); return false; }
-  commit(pl.pieces, pl.idx, pl.kind === 'replace' ? 'Replaced' : '');
+  commit(pl.pieces, pl.idx, pl.note || (pl.kind === 'replace' ? 'Replaced' : ''));
   return true;
 }
 function deleteSel() {
   unlockAudio(); const pl = planDelete();
   if (!pl.ok) { errToast(pl.reason); return false; }
-  commit(pl.pieces, pl.idx, 'Deleted'); return true;
+  commit(pl.pieces, pl.idx, pl.pair ? 'Deleted Split + Merge' : 'Deleted'); return true;
 }
 function undo() {
   const h = G.hist.pop();
@@ -190,11 +206,11 @@ function keepSelInView() {
   if (Math.abs(p.x) > 0.8 || p.y > 0.8 || p.y < lowEdge || p.z > 1) frameBuildCamera();
 }
 function afterEdit() {
-  const pcs = curPieces(), n = pcs.length, fin = pcs[n - 1] === 'finish';
+  const pcs = curPieces(), n = pcs.length, lay = layout(pcs), fin = pcs[n - 1] === 'finish' || lay.closed;
   if (!selValid()) G.sel = null;
   const ins = G.editMode === 'insert';
   $('modeIns').classList.toggle('on', ins); $('modeRep').classList.toggle('on', !ins);
-  $('buildInfo').textContent = `${n - 1} pieces · ${fin ? '🏁 ready' : 'needs 🏁 Finish'}`;
+  $('buildInfo').textContent = `${n - 1} pieces · ${lay.closed ? '🔁 circuit ready' : fin ? '🏁 ready' : lay.twinOpen ? 'needs ⋏ Merge + 🏁 Finish' : 'needs 🏁 Finish (or close the loop)'}`;
   $('selInfo').innerHTML = selValid()
     ? `Selected: <b>${pcs[G.sel] === 'start' ? 'Start' : label(pcs[G.sel])}</b> (#${G.sel})`
     : 'Tap a track piece to select it';
@@ -202,8 +218,8 @@ function afterEdit() {
   $('btnUndo').disabled = G.hist.length === 0;
   const hint = selValid()
     ? (ins ? 'Palette adds a piece AFTER the selected one. Yellow ghost = fits, red = blocked.' : 'Palette REPLACES the selected piece.')
-    : (fin ? 'Palette adds before 🏁 Finish. Tap a piece to edit the middle.' : 'Snap pieces onto the end. Tap a piece to select it.');
-  msg(fin && !selValid() ? 'Track complete! ▶ Test race, or tap a piece to edit it.' : hint);
+    : (fin ? 'Palette adds before 🏁 Finish. Tap a piece to edit the middle.' : lay.twinOpen ? 'Lanes are split: add pieces, then ⋏ Merge them.' : 'Snap pieces onto the end. Tap a piece to select it.');
+  msg(lay.closed && !selValid() ? `Circuit closed! 🔁 ${G.S ? G.S.laps || 3 : 3} laps. ▶ Test race, or tap a piece to edit it.` : fin && !selValid() ? 'Track complete! ▶ Test race, or tap a piece to edit it.' : hint);
   document.querySelectorAll('.piece').forEach((b) => b.classList.toggle('dis', !planEdit(b.dataset.type).ok));
   updateSelection(); updateGhost(); hud();
 }
@@ -276,9 +292,13 @@ function enterRace() {
 }
 function restartRace() {
   const R = G.race; Object.assign(R, { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0 });
+  G.car.lap = 0; G.car.wantLane = 1; G.laneManual = false;
   resetCar(G.car, G.S, 0, 0); placeCarMesh(true); snapCam();
   const fin = level().pieces[level().pieces.length - 1] === 'finish';
-  msg(fin ? 'Hold ▶ Gas (↑) to go! Boosters ⚡ give speed — loops need it.' : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.');
+  const split = G.S.hasSplit ? ' At ⋎ splits pick a lane with ← → (inside lane on a curve is shorter!).' : '';
+  msg(G.S.closed ? `Circuit! ${G.S.laps} laps. Hold ▶ Gas (↑) to go!${split}`
+    : fin ? 'Hold ▶ Gas (↑) to go! Boosters ⚡ give speed — loops need it.' + split : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.');
+  updateLaneUI();
   hideResult(); hud();
 }
 function enterSpace() {
@@ -310,7 +330,7 @@ function finishRace() {
   const pts = Math.max(100, Math.round(2000 - t * 80)) + R.loops * 100 + R.jumps * 150 + R.boosts * 25 - R.respawns * 100;
   G.score += Math.max(50, pts); store.set('score', G.score); store.set('best', G.best);
   showResult(newBest ? 'New best! 🏆' : 'Finished! 🏁',
-    `Time <b>${fmt(t)}</b> (best ${fmt(G.best[key])})<br>Loops ${R.loops} · Jumps ${R.jumps} · Boosts ${R.boosts}${R.respawns ? ` · Crashes ${R.respawns}` : ''}<br>+${Math.max(50, pts)} points`);
+    `Time <b>${fmt(t)}</b> (best ${fmt(G.best[key])})${G.S.closed ? ` · ${G.S.laps} laps` : ''}<br>Loops ${R.loops} · Jumps ${R.jumps} · Boosts ${R.boosts}${R.respawns ? ` · Crashes ${R.respawns}` : ''}<br>+${Math.max(50, pts)} points`);
   hud();
 }
 
@@ -329,6 +349,9 @@ function stepRace() {
     if (e === 'landed' || (e === 'reattach' && R.inJump)) { R.inJump = false; R.jumps++; toast('BIG AIR!'); sfx('land'); }
     if (e === 'launch') sfx('jump');
     if (e === 'crash') { toast('CRASH!'); sfx('crash'); msg(car.crashMsg + ' Respawning…'); }
+    if (e === 'lap' && !car.finished && car.lap < G.S.laps) { toast(`LAP ${car.lap + 1}/${G.S.laps}`); sfx('loop'); msg(`Lap ${car.lap + 1} of ${G.S.laps}`); }
+    if (e === 'split') { toast(car.laneSide < 0 ? '← LEFT LANE' : 'RIGHT LANE →'); }
+    if (e === 'merge') { if (!G.laneManual) car.wantLane = -car.wantLane; G.laneManual = false; updateLaneUI(); } // alternate by default
     if (e === 'finish') finishRace();
   }
   car.events.length = 0;
@@ -394,9 +417,11 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase(); keys.add(k);
   if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
   if (k === 'r' && G.mode !== 'build') restart();
+  if (G.mode === 'race' && (k === 'arrowleft' || k === 'a')) chooseLane(-1);
+  if (G.mode === 'race' && (k === 'arrowright' || k === 'd')) chooseLane(1);
   if (k === 'b' && G.mode !== 'build') enterBuild();
   if (G.mode === 'build') {
-    const n = parseInt(k, 10); if (n >= 1 && n <= PALETTE.length) addPiece(PALETTE[n - 1]);
+    if (KEY_PIECE[k]) addPiece(KEY_PIECE[k]);
     if (k === 'z') undo();
     if (k === 'delete' || k === 'backspace') deleteSel();
     if (k === 'q') { G.editMode = G.editMode === 'insert' ? 'replace' : 'insert'; afterEdit(); }
@@ -425,6 +450,16 @@ function hold(btn, name) {
   btn.addEventListener('pointerleave', off); btn.addEventListener('pointercancel', off);
 }
 hold($('btnGas'), 'gas'); hold($('btnBrake'), 'brake');
+// twin lanes: choose which lane to take at the next Split (locked while on the split lanes)
+function chooseLane(side) {
+  G.car.wantLane = side; G.laneManual = true; updateLaneUI();
+  if (G.car.laneLocked && G.car.laneSide !== side) toast('Lane set for the next split');
+}
+function updateLaneUI() {
+  $('btnLaneL').classList.toggle('on', G.car.wantLane < 0); $('btnLaneR').classList.toggle('on', G.car.wantLane > 0);
+}
+$('btnLaneL').addEventListener('pointerdown', (e) => { e.preventDefault(); chooseLane(-1); });
+$('btnLaneR').addEventListener('pointerdown', (e) => { e.preventDefault(); chooseLane(1); });
 document.querySelectorAll('#spaceCtl .sm').forEach((b) => b.addEventListener('pointerdown', (e) => {
   e.preventDefault(); space.adjust(+(b.dataset.a || 0), +(b.dataset.p || 0));
 }));

@@ -7,6 +7,8 @@ export const BASE_Y = 0.35;   // track height at level 0
 export const TRACK_W = 1.3;   // road width
 export const LOOP_R = 2.6;    // loop radius
 const LOOP_SHIFT = 1.6;       // sideways offset so loop entry/exit don't overlap
+export const LANE = 0.95;     // sideways offset of each twin lane between a Split and a Merge
+export const LAPS = 3;        // laps to win on a closed circuit
 
 const DIRS = [ [0, -1], [1, 0], [0, 1], [-1, 0] ]; // N E S W  (x, z)
 const UP = new THREE.Vector3(0, 1, 0);
@@ -20,16 +22,20 @@ export const PIECES = {
   loop:     { label: 'Loop',     icon: '➰', cells: 2 },
   booster:  { label: 'Booster',  icon: '⚡', cells: 1 },
   jump:     { label: 'Jump',     icon: '⤴', cells: 2 },
+  split:    { label: 'Split',    icon: '⋎', cells: 1 },
+  merge:    { label: 'Merge',    icon: '⋏', cells: 1 },
   finish:   { label: 'Finish',   icon: '🏁', cells: 1 },
 };
-export const PALETTE = ['straight', 'curveL', 'curveR', 'rampUp', 'rampDown', 'booster', 'loop', 'jump', 'finish'];
+export const PALETTE = ['straight', 'curveL', 'curveR', 'rampUp', 'rampDown', 'booster', 'loop', 'jump', 'split', 'merge', 'finish'];
+// pieces allowed on the twin lanes between a Split and its Merge
+export const TWIN_OK = new Set(['straight', 'curveL', 'curveR', 'rampUp', 'rampDown', 'booster', 'merge']);
 
 // Local piece shape: returns {f, s, h} (forward, side(right), height) for t in [0,1],
 // plus optional loop centre for the "up" vector.
 function local(type, t) {
   const C = CELL;
   switch (type) {
-    case 'start': case 'straight': case 'booster': case 'finish':
+    case 'start': case 'straight': case 'booster': case 'finish': case 'split': case 'merge':
       return { f: C * t, s: 0, h: 0 };
     case 'curveR': case 'curveL': {
       const a = t * Math.PI / 2, sg = type === 'curveR' ? 1 : -1;
@@ -97,14 +103,30 @@ export function layout(types) {
   let st = startState();
   const occ = new Map();
   const placed = [];
+  let twin = false;
   for (let idx = 0; idx < types.length; idx++) {
     const type = types[idx];
     const cells = cellsOf(type, st);
-    placed.push({ type, state: { ...st }, cells });
+    placed.push({ type, state: { ...st }, cells, twin });
     cells.forEach((c) => occ.set(c, idx));
     st = advance(type, st);
+    if (type === 'split') twin = true;
+    if (type === 'merge') twin = false;
   }
-  return { placed, end: st, occ };
+  const s0 = startState();
+  const closed = types.length > 4 && !twin && types[0] === 'start' &&
+    Math.abs(st.x - s0.x) < 1e-6 && Math.abs(st.z - s0.z) < 1e-6 && st.dir === s0.dir && st.level === s0.level;
+  return { placed, end: st, occ, closed, twinOpen: twin };
+}
+
+// Does this piece list close back onto the Start (a continuous circuit)?
+export function isClosed(types) { return layout(types).closed; }
+
+// Index of the Merge paired with the Split at `i` (or Split paired with Merge at `i`); -1 if none.
+export function partnerOf(types, i) {
+  if (types[i] === 'split') { for (let k = i + 1; k < types.length; k++) { if (types[k] === 'merge') return k; if (types[k] === 'split') return -1; } }
+  if (types[i] === 'merge') { for (let k = i - 1; k >= 0; k--) { if (types[k] === 'split') return k; if (types[k] === 'merge') return -1; } }
+  return -1;
 }
 
 // Validate a complete piece list (start first, finish only last, no overlaps, heights 0..4).
@@ -112,10 +134,16 @@ export function validate(types) {
   if (types[0] !== 'start') return { ok: false, reason: 'Track must begin with Start', at: 0 };
   let st = startState();
   const occ = new Set();
+  let twin = false;
   for (let i = 0; i < types.length; i++) {
     const type = types[i];
+    if (!PIECES[type] && type !== 'start') return { ok: false, reason: 'Unknown piece', at: i };
     if (type === 'start' && i > 0) return { ok: false, reason: 'Only one Start', at: i };
     if (type === 'finish' && i !== types.length - 1) return { ok: false, reason: 'Finish must be last', at: i };
+    if (type === 'merge' && !twin) return { ok: false, reason: 'Merge needs a Split before it', at: i };
+    if (type === 'split' && twin) return { ok: false, reason: 'Already split: add a Merge first', at: i };
+    if (twin && type === 'finish') return { ok: false, reason: 'Merge the lanes before the Finish', at: i };
+    if (twin && !TWIN_OK.has(type)) return { ok: false, reason: `No ${PIECES[type].label}s on split lanes`, at: i };
     if (type === 'rampDown' && st.level <= 0) return { ok: false, reason: 'Too low: ground level', at: i };
     if (type === 'rampUp' && st.level >= 4) return { ok: false, reason: 'Too high!', at: i };
     for (const c of cellsOf(type, st)) {
@@ -123,6 +151,8 @@ export function validate(types) {
       occ.add(c);
     }
     st = advance(type, st);
+    if (type === 'split') twin = true;
+    if (type === 'merge') twin = false;
   }
   return { ok: true };
 }
@@ -130,13 +160,9 @@ export function validate(types) {
 // Can `type` be appended to the track `types`? returns {ok, reason}
 export function canAppend(types, type) {
   if (types[types.length - 1] === 'finish') return { ok: false, reason: 'Finish is already placed' };
-  const { end, occ } = layout(types);
-  if (type === 'rampDown' && end.level <= 0) return { ok: false, reason: 'Already at ground level' };
-  if (type === 'rampUp' && end.level >= 4) return { ok: false, reason: 'Too high!' };
-  const cells = cellsOf(type, end);
-  for (const c of cells) if (occ.has(c)) return { ok: false, reason: 'That spot is taken' };
-  // the cell after a jump gap needs to stay free of crossing track as well: fine
-  return { ok: true, cells };
+  const v = validate(types.concat(type));
+  if (!v.ok) return { ok: false, reason: v.reason === 'Track would overlap itself' ? 'That spot is taken' : v.reason };
+  return { ok: true, cells: cellsOf(type, layout(types).end) };
 }
 
 function toWorld(st, l) {
@@ -149,15 +175,19 @@ function toWorld(st, l) {
 }
 
 // Build a dense arc-length sampled path for physics + rendering.
+// Closed circuits (end state == start state) wrap: the last sample coincides with the first,
+// and neighbour lookups / sampling wrap around so the car can lap continuously.
 export function buildPath(types, ds = 0.08) {
-  const { placed, end } = layout(types);
-  const raw = []; // {p, piece, gap, center}
+  const { placed, end, closed } = layout(types);
+  const sm = (u) => u * u * (3 - 2 * u);
+  const raw = []; // {p, piece, gap, center, lane}
   placed.forEach((pc, pi) => {
     const N = pc.type === 'loop' ? 400 : pc.type === 'jump' ? 120 : 60;
     for (let k = 0; k <= N; k++) {
       if (k === 0 && pi > 0) continue; // shared joint
       const t = k / N, l = local(pc.type, t);
-      raw.push({ p: toWorld(pc.state, l), piece: pi, gap: !!l.gap,
+      const lane = pc.type === 'split' ? sm(t) : pc.type === 'merge' ? 1 - sm(t) : pc.twin ? 1 : 0;
+      raw.push({ p: toWorld(pc.state, l), piece: pi, gap: !!l.gap, lane,
         center: l.center ? toWorld(pc.state, l.center) : null });
     }
   });
@@ -167,10 +197,15 @@ export function buildPath(types, ds = 0.08) {
   const total = cum[cum.length - 1];
   // resample at uniform spacing
   const n = Math.max(2, Math.ceil(total / ds) + 1);
-  const S = { n, ds: total / (n - 1), total, pos: [], tan: [], up: [], side: [], kUp: new Float32Array(n),
-    piece: new Int16Array(n), gap: new Uint8Array(n), boost: new Uint8Array(n), loop: new Uint8Array(n),
-    types: types.slice(), placed, end, pieceStart: [] };
+  const S = { n, ds: total / (n - 1), total, pos: [], tan: [], up: [], side: [], kUp: new Float32Array(n), kSide: new Float32Array(n),
+    piece: new Int16Array(n), gap: new Uint8Array(n), boost: new Uint8Array(n), loop: new Uint8Array(n), lane: new Float32Array(n),
+    types: types.slice(), placed, end, pieceStart: [], closed, laps: closed ? LAPS : 0,
+    hasSplit: types.includes('split') };
+  // wrapped (closed) or clamped (open) neighbour index
+  const W = closed ? (i) => ((i % (n - 1)) + (n - 1)) % (n - 1) : (i) => Math.min(n - 1, Math.max(0, i));
+  S.wrap = W;
   let j = 0;
+  const centers = [];
   for (let i = 0; i < n; i++) {
     const s = i * S.ds;
     while (j < raw.length - 2 && cum[j + 1] < s) j++;
@@ -179,49 +214,59 @@ export function buildPath(types, ds = 0.08) {
     S.pos.push(r0.p.clone().lerp(r1.p, a));
     const pr = a < 0.5 ? r0 : r1;
     S.piece[i] = pr.piece; S.gap[i] = (r0.gap && r1.gap) ? 1 : 0;
+    S.lane[i] = r0.lane + (r1.lane - r0.lane) * a;
     const t = types[pr.piece];
     S.boost[i] = t === 'booster' ? 1 : 0;
     S.loop[i] = (t === 'loop' && (r0.center || r1.center)) ? 1 : 0;
-    S._center = S._center || [];
-    S._center.push(r0.center && r1.center ? r0.center.clone().lerp(r1.center, a) : null);
+    centers.push(r0.center && r1.center ? r0.center.clone().lerp(r1.center, a) : null);
   }
+  if (closed) S.pos[n - 1].copy(S.pos[0]);
   for (let i = 0; i < n; i++) {
-    const a = S.pos[Math.max(0, i - 1)], b = S.pos[Math.min(n - 1, i + 1)];
+    const a = S.pos[W(i - 1)], b = S.pos[W(i + 1)];
     const T = b.clone().sub(a).normalize();
     let U;
-    const c = S._center[i];
+    const c = centers[i];
     if (c) U = c.clone().sub(S.pos[i]);
     else U = UP.clone();
     U.addScaledVector(T, -U.dot(T)).normalize();
     S.tan.push(T); S.up.push(U); S.side.push(new THREE.Vector3().crossVectors(T, U).normalize());
   }
   // smooth up vectors a bit at loop joins
+  const i0 = closed ? 0 : 1, i1 = closed ? n - 1 : n - 1;
   for (let pass = 0; pass < 3; pass++) {
-    for (let i = 1; i < n - 1; i++) {
-      const U = S.up[i - 1].clone().add(S.up[i]).add(S.up[i]).add(S.up[i + 1]);
+    for (let i = i0; i < i1; i++) {
+      const U = S.up[W(i - 1)].clone().add(S.up[i]).add(S.up[i]).add(S.up[W(i + 1)]);
       U.addScaledVector(S.tan[i], -U.dot(S.tan[i])).normalize();
       S.up[i] = U; S.side[i] = new THREE.Vector3().crossVectors(S.tan[i], U).normalize();
     }
+    if (closed) { S.up[n - 1] = S.up[0].clone(); S.side[n - 1] = S.side[0].clone(); }
   }
-  // curvature toward up: d2p/ds2 . up
+  // curvature toward up: d2p/ds2 . up ; sideways curvature dT/ds . side (for twin-lane path length)
   const k = 6;
   for (let i = 0; i < n; i++) {
-    const a = S.pos[Math.max(0, i - k)], b = S.pos[i], c = S.pos[Math.min(n - 1, i + k)];
+    const a = S.pos[W(i - k)], b = S.pos[i], c = S.pos[W(i + k)];
     const h = S.ds * k;
     const acc = a.clone().add(c).addScaledVector(b, -2).multiplyScalar(1 / (h * h));
-    S.kUp[i] = (i - k < 0 || i + k >= n) ? 0 : acc.dot(S.up[i]);
+    const edge = !closed && (i - k < 0 || i + k >= n);
+    S.kUp[i] = edge ? 0 : acc.dot(S.up[i]);
+    S.kSide[i] = edge ? 0 : acc.dot(S.side[i]);
   }
   for (let i = 0; i < n; i++) if (S.pieceStart[S.piece[i]] === undefined) S.pieceStart[S.piece[i]] = i;
-  delete S._center;
   return S;
 }
 
+// Wrap (closed circuit) or clamp (open track) a distance along the path.
+export function wrapS(S, s) { return S.closed ? ((s % S.total) + S.total) % S.total : s; }
+
 export function sampleAt(S, s) {
+  s = wrapS(S, s);
   const x = Math.min(S.n - 1.0001, Math.max(0, s / S.ds));
   const i = Math.floor(x), a = x - i;
   return {
-    i, p: S.pos[i].clone().lerp(S.pos[i + 1], a),
+    i, a, p: S.pos[i].clone().lerp(S.pos[i + 1], a),
     t: S.tan[i].clone().lerp(S.tan[i + 1], a).normalize(),
     u: S.up[i].clone().lerp(S.up[i + 1], a).normalize(),
+    sd: S.side[i].clone().lerp(S.side[i + 1], a).normalize(),
+    lane: S.lane[i] + (S.lane[i + 1] - S.lane[i]) * a,
   };
 }

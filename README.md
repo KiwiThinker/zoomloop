@@ -2,7 +2,14 @@
 
 Original snap-track toy-car racing game (three.js, static site). Build orange tracks from snap-on pieces, then race a die-cast-style car through loops, boosters and jumps. Level 4 "Orbit Hop" is a space level: launch off a ramp and coast under Newtonian gravity (a = G·M/r², semi-implicit Euler, fixed 1/120 s step) to land on a target pad.
 
+## v3: circuits, Split / Merge, overpasses
+
+- **Closed circuits**: if the last piece lands back on the Start (same spot, direction and height), the track is a circuit (🔁 in the builder). No Finish needed: the car laps continuously and the race ends after 3 laps (lap counter shown). A Finish piece can still be the last piece of a circuit.
+- **Split ⋎ / Merge ⋏ pieces** (keys **Y** / **M**): a Split divides the road into two parallel lanes in the same grid cells; a Merge joins them again. Pieces between them (straights, curves, ramps, boosters) are built twin-lane; loops, jumps and the Finish must go after the Merge. While racing, pick the lane for the next split with **← / →** (or the Left/Right lane buttons on touch); otherwise the car alternates lanes each time. The inside lane of a curve is shorter, so it's a real shortcut. Dropping a Split into the middle of a track adds its Merge automatically; deleting either one deletes the pair (undo brings both back).
+- **Overpasses / figure-eights**: track can cross over or under itself at a different height (Ramp Up / Ramp Down; five levels 0–4). Example figure-eight: Start, Straight, Straight, Ramp Up, Curve L, Curve L, Straight, Curve L, Straight, Ramp Down, Curve R, Straight, Straight, Curve R, Straight, Curve R.
+- **Pillars** under raised track stop on top of any lower track below them (they only reach the ground when nothing is underneath). Loops stand on a side post and axle so the support never pierces the loop's road.
+
 - Live at https://zoomloop.grok.me/ (published from Grok chat Build mode; the live copy also has a Grok-added share card, favicon and banner)
 - Run: `python3 -m http.server 8765` in this folder, open http://localhost:8765/
 - Code: `src/track.js` (pieces, grid snap, path), `src/physics.js` (car + orbit physics), `src/render.js` (scene, meshes, car), `src/space.js` (space level), `src/main.js` (modes, input, HUD), `src/audio.js` (synth sfx), `src/levels.js` (starter tracks)
-- Test: `node tools/playtest.mjs` (needs the server on :8765 and playwright-core; writes screenshots to previews/)
+- Test: `node tools/playtest.mjs`, `node tools/edittest.mjs`, `node tools/v3test.mjs` (circuits, split/merge, figure-eight, pillars). They need the server on :8765 and playwright-core, and write screenshots to previews/

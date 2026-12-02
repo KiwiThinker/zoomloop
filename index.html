@@ -13,7 +13,7 @@
 } }
 </script>
 </head>
-<body data-build="v2">
+<body data-build="v3">
 <canvas id="game"></canvas>
 
 <header id="hud">
@@ -59,6 +59,10 @@
 <!-- Touch / mouse controls -->
 <div id="raceCtl" class="ctl hidden">
   <button id="btnBrake" class="big brake">◀<small>Brake</small></button>
+  <div id="laneCtl" class="lanes hidden">
+    <button id="btnLaneL" class="lane">◀<small>Left lane</small></button>
+    <button id="btnLaneR" class="lane on">▶<small>Right lane</small></button>
+  </div>
   <button id="btnGas" class="big gas">▶<small>Gas</small></button>
 </div>
 <div id="spaceCtl" class="ctl hidden">

@@ -1,6 +1,6 @@
 // Fixed-timestep physics: car on a track (1D along the path + free flight) and orbit gravity.
 import * as THREE from 'three';
-import { sampleAt, TRACK_W } from './track.js';
+import { sampleAt, wrapS, TRACK_W, LANE } from './track.js';
 
 export const DT = 1 / 120;
 export const G_TRACK = 16;          // toy-scale gravity on tracks
@@ -10,12 +10,18 @@ const BOOST = 45, VMAX_BOOST = 26, GRIP = 6; // GRIP: little bit of toy "magnet"
 export function makeCar() {
   return { mode: 'track', s: 0, v: 0, pos: new THREE.Vector3(), vel: new THREE.Vector3(),
     T: new THREE.Vector3(0, 0, -1), U: new THREE.Vector3(0, 1, 0), air: 0, fromIdx: 0, crashT: 0,
-    lastPiece: 0, events: [] };
+    lastPiece: 0, events: [], lap: 0, laneSide: 1, wantLane: 1, laneLocked: false, laneOff: 0 };
 }
+
+// Sideways offset of the car's lane at sample q (0 on single track).
+function laneOffset(car, q) { return car.laneLocked ? car.laneSide * LANE * q.lane : 0; }
 
 export function resetCar(car, S, s = 0, v = 0) {
   car.mode = 'track'; car.s = s; car.v = v; car.air = 0; car.crashT = 0; car.events.length = 0; car.offEnd = false; car.finished = false;
-  const q = sampleAt(S, s); car.pos.copy(q.p); car.T.copy(q.t); car.U.copy(q.u);
+  const q = sampleAt(S, s); car.s = wrapS(S, s);
+  car.laneLocked = q.lane > 1e-3; if (car.laneLocked) car.laneSide = car.wantLane;
+  car.laneOff = laneOffset(car, q);
+  car.pos.copy(q.p).addScaledVector(q.sd, car.laneOff); car.T.copy(q.t); car.U.copy(q.u);
   car.vel.copy(q.t).multiplyScalar(v); car.lastPiece = S.piece[q.i];
 }
 
@@ -36,14 +42,30 @@ export function stepCar(car, S, input) {
     if (S.boost[i] && car.v < VMAX_BOOST) { a += BOOST; if (!car._boosting) car.events.push('boost'); car._boosting = true; }
     else car._boosting = false;
     car.v += a * DT;
-    car.s += car.v * DT;
-    if (car.s < 0) { car.s = 0; car.v = Math.max(0, car.v); }
+    // On a twin lane the car's own lane is shorter (inside of a curve) or longer (outside):
+    // progress along the centreline = v / (1 - kSide * offset).
+    const lf = car.laneOff ? Math.min(2, Math.max(0.45, 1 - S.kSide[i] * car.laneOff)) : 1;
+    car.s += car.v * DT / lf;
+    let wrapped = false;
+    if (S.closed) {
+      if (car.s >= S.total) { car.s -= S.total; car.lap++; wrapped = true; car.events.push('lap'); }
+      else if (car.s < 0) { car.s += S.total; car.lap--; }
+    } else if (car.s < 0) { car.s = 0; car.v = Math.max(0, car.v); }
     const q2 = sampleAt(S, car.s);
     const pi = S.piece[q2.i];
-    if (pi !== car.lastPiece) { if (S.types[car.lastPiece] === 'loop' && pi > car.lastPiece) car.events.push('loopDone'); car.lastPiece = pi; }
+    if (pi !== car.lastPiece) { if (S.types[car.lastPiece] === 'loop' && (pi > car.lastPiece || wrapped)) car.events.push('loopDone'); car.lastPiece = pi; }
+    // twin lanes: lock the chosen lane when the Split starts, release it after the Merge
+    if (!car.laneLocked && q2.lane > 1e-3) { car.laneLocked = true; car.laneSide = car.wantLane; car.events.push('split'); }
+    else if (car.laneLocked && q2.lane <= 1e-3) { car.laneLocked = false; car.events.push('merge'); }
+    car.laneOff = laneOffset(car, q2);
     // normal force per unit mass: N = k*v^2 + g*(y . up)
     const N = S.kUp[q2.i] * car.v * car.v + G_TRACK * q2.u.y + (S.loop[q2.i] ? 0 : GRIP);
-    car.pos.copy(q2.p); car.T.copy(q2.t); car.U.copy(q2.u);
+    car.pos.copy(q2.p).addScaledVector(q2.sd, car.laneOff); car.T.copy(q2.t); car.U.copy(q2.u);
+    if (S.closed) {
+      if (S.laps && !car.finished && car.lap >= S.laps) { car.finished = true; car.events.push('finish'); }
+      if (N < 0 && S.loop[q2.i]) { crash(car, 'Too slow for the loop!'); car.vel.copy(q2.t).multiplyScalar(car.v); return; }
+      car.grip = N; return;
+    }
     const hasFinish = S.types[S.types.length - 1] === 'finish';
     if (hasFinish && !car.finished && car.s >= S.total - 2) { car.finished = true; car.events.push('finish'); }
     if (car.s >= S.total - 1e-3) {
@@ -59,9 +81,11 @@ export function stepCar(car, S, input) {
     car.pos.addScaledVector(car.vel, DT);
     // look for track to land on, ahead of where we left
     if (car.air > 0.04 && !car.offEnd) {
-      const i0 = Math.max(0, car.fromIdx - 10), i1 = Math.min(S.n - 1, car.fromIdx + 900);
+      const i0 = S.closed ? car.fromIdx - 10 : Math.max(0, car.fromIdx - 10);
+      const i1 = S.closed ? car.fromIdx + 900 : Math.min(S.n - 1, car.fromIdx + 900);
       let best = -1, bd = 1e9;
-      for (let i = i0; i <= i1; i += 2) {
+      for (let ii = i0; ii <= i1; ii += 2) {
+        const i = S.closed ? S.wrap(ii) : ii;
         if (S.gap[i]) continue;
         const d = S.pos[i].distanceToSquared(car.pos);
         if (d < bd) { bd = d; best = i; }
@@ -70,6 +94,7 @@ export function stepCar(car, S, input) {
         const rel = car.pos.clone().sub(S.pos[best]);
         const h = rel.dot(S.up[best]), lat = Math.abs(rel.dot(S.side[best]));
         if (h <= 0.02 && h > -1.2 && lat < TRACK_W * 0.75 && car.vel.dot(S.tan[best]) > -2) {
+          if (S.closed && best < car.fromIdx - 10) { car.lap++; car.events.push('lap'); }
           car.mode = 'track'; car.s = best * S.ds; car.v = Math.max(0, car.vel.dot(S.tan[best]));
           car.lastPiece = S.piece[best];
           car.events.push(car.air > 0.35 ? 'landed' : 'reattach');
