@@ -1,0 +1,131 @@
+// v4 AI racers: pace, cornering, inside lines, overtaking and split-lane choices.
+import { sampleAt, LANE } from './track.js';
+import { trackGap, latBounds, laneCenter } from './physics.js';
+
+// Seven distinct rivals (numbers 2..8). pace scales motor power + top speed.
+export const AI_ROSTER = [
+  { num: 2, name: 'Bolt',   color: 0x2a6df4, pace: 1.03, aggr: 0.9, line: 0.9,  skill: 1.0 },
+  { num: 3, name: 'Sunny',  color: 0xffc21a, pace: 0.99, aggr: 0.6, line: 0.7,  skill: 0.9 },
+  { num: 4, name: 'Kiwi',   color: 0x33c15a, pace: 1.01, aggr: 0.8, line: 0.8,  skill: 0.95 },
+  { num: 5, name: 'Grape',  color: 0x9b4dff, pace: 0.97, aggr: 0.5, line: 0.6,  skill: 0.85 },
+  { num: 6, name: 'Coral',  color: 0xff7a1a, pace: 1.00, aggr: 0.7, line: 0.75, skill: 0.9 },
+  { num: 7, name: 'Mint',   color: 0x19c8c8, pace: 0.98, aggr: 0.65, line: 0.65, skill: 0.88 },
+  { num: 8, name: 'Berry',  color: 0xff4fa3, pace: 1.02, aggr: 0.85, line: 0.85, skill: 0.97 },
+];
+
+const idxAt = (S, s) => sampleAt(S, s).i;
+
+// Look ahead along the track: returns {kSide, kUp, loop, gap, boost, lane, splitSoon}
+function look(S, s, dist) {
+  let kSide = 0, loop = false, gap = false, laneMax = 0, kUpMin = 0;
+  const n = Math.ceil(dist / 0.5);
+  for (let k = 0; k <= n; k++) {
+    const ss = s + k * 0.5;
+    if (!S.closed && ss > S.total) break;
+    const i = idxAt(S, ss);
+    if (Math.abs(S.kSide[i]) > Math.abs(kSide)) kSide = S.kSide[i];
+    if (S.loop[i]) loop = true;
+    if (S.gap[i]) gap = true;
+    if (S.kUp[i] < kUpMin) kUpMin = S.kUp[i];
+    laneMax = Math.max(laneMax, S.lane[i]);
+  }
+  return { kSide, loop, gap, laneMax, kUpMin };
+}
+
+// Decide the AI car's inputs for this step. Mutates nothing except car.ai* memory.
+export function aiDrive(car, cars, S, raceTime) {
+  const P = car.prof;
+  const out = { gas: 1, brake: 0, steer: 0 };
+  if (car.mode !== 'track') return out;
+  const q = sampleAt(S, car.s);
+  const ahead = look(S, car.s, 7);
+  const near = look(S, car.s, 2.5);
+
+  // --- speed: ease off for tight flat curves, never before loops / jumps (they need speed) ---
+  const k = Math.abs(ahead.kSide);
+  const danger = ahead.loop || ahead.gap || near.loop || near.gap;
+  if (!danger && k > 0.3) {
+    const vmax = (13 + 3 * P.skill) / Math.sqrt(k / 0.3); // tighter curve -> slower, but stay competitive
+    if (car.v > vmax + 1.5) { out.gas = 0; out.brake = Math.min(1, (car.v - vmax) / 4); }
+    else if (car.v > vmax) out.gas = 0.3;
+  }
+  // crests: don't fly off a ramp top too fast unless a jump follows
+  if (!danger && ahead.kUpMin < -0.25 && car.v > 15) out.gas = 0.5;
+
+  // --- mild, fair rubber-banding against the player ---
+  const player = cars[0];
+  const gapP = (player.lap * S.total + player.s) - (car.lap * S.total + car.s); // >0: player ahead
+  let band = 1;
+  if (gapP > 6) band = 1 + Math.min(0.07, (gapP - 6) * 0.004);
+  else if (gapP < -6) band = 1 - Math.min(0.06, (-gapP - 6) * 0.004);
+  car.pace = P.pace * band * (car.aiPaceJitter || 1);
+
+  // --- steering target (offset within the current road / lane) ---
+  const [lo, hi] = latBounds(car, q.lane);
+  const c = laneCenter(car, q.lane);
+  let target = c + (car.prefRel || 0);
+
+  // inside line on curves: curvature vector points to the inside; kSide = curv . side
+  if (Math.abs(near.kSide) > 0.08 || Math.abs(ahead.kSide) > 0.12) {
+    const kk = Math.abs(near.kSide) > 0.08 ? near.kSide : ahead.kSide;
+    const inside = Math.sign(kk);
+    const room = inside > 0 ? hi - c : c - lo;
+    target = c + inside * room * 0.8 * P.line;
+  }
+
+  // --- overtaking: slower car ahead in our path -> move to the freer side ---
+  let blocker = null, bd = 1e9;
+  for (const o of cars) {
+    if (o === car || (o.mode !== 'track' && o.mode !== 'done')) continue;
+    if (Math.abs(o.pos.y - car.pos.y) > 1.0) continue;
+    const d = trackGap(S, car.s, o.s);
+    if (d > 0.3 && d < 7 + 3 * P.aggr && d < bd && Math.abs(o.lat - car.lat) < 1.05) {
+      // only if we're catching it
+      if (o.v < car.v + 1.2 || o.finished || o.mode === 'done') { blocker = o; bd = d; }
+    }
+  }
+  if (blocker) {
+    const sideRoom = (side) => {
+      const edge = side < 0 ? car.lat - lo : hi - car.lat;
+      let free = edge;
+      for (const o of cars) {
+        if (o === car || (o.mode !== 'track' && o.mode !== 'done')) continue;
+        const d = trackGap(S, car.s, o.s);
+        if (d > -2.2 && d < 7 && Math.sign(o.lat - car.lat) === side && Math.abs(o.lat - car.lat) < 2.4) free -= 0.6;
+      }
+      return free;
+    };
+    const L = sideRoom(-1), R = sideRoom(1);
+    let side;
+    if (car.passSide && car.passT > 0 && Math.max(L, R) > 1.0) side = car.passSide;
+    else side = L > R + 0.15 ? -1 : R > L + 0.15 ? 1 : (P.num % 2 ? -1 : 1);
+    if (Math.max(L, R) > 1.0) {
+      car.passSide = side; car.passT = 0.8;
+      target = blocker.lat + side * 1.2;
+    } else if (bd < 2.6 && blocker.v < car.v) {
+      out.gas = Math.min(out.gas, 0.4); // boxed in: follow instead of ramming
+    }
+  }
+  if (car.passT > 0) car.passT -= 1 / 120;
+
+  // --- split lanes: choose a branch ---
+  if (!car.laneLocked) {
+    const soon = look(S, car.s, 5);
+    if (soon.laneMax > 1e-3 && car.aiSplitFor !== car.splitCount) {
+      // prefer the inside lane of the next curve, otherwise alternate / personal preference
+      let pick = P.num % 2 ? -1 : 1;
+      const k2 = ahead.kSide;
+      if (Math.abs(k2) > 0.1) pick = Math.sign(k2); // inside = toward curvature
+      if (blocker && Math.sign(blocker.lat || 1) === pick) pick = -pick; // other lane if blocked
+      car.wantLane = pick; car.aiSplitFor = car.splitCount;
+      // drift toward the chosen side before the split so the branch looks natural
+    }
+    if (soon.laneMax > 1e-3 && !blocker) target = car.wantLane * 0.6;
+  }
+
+  target = Math.min(hi, Math.max(lo, target));
+  const err = target - car.lat;
+  out.steer = Math.max(-1, Math.min(1, err * 1.6));
+  if (Math.abs(err) < 0.04) out.steer = 0;
+  return out;
+}

@@ -1,4 +1,5 @@
-// Fixed-timestep physics: car on a track (1D along the path + free flight) and orbit gravity.
+// Fixed-timestep physics: cars on a track (along the path + free lateral steering + free flight),
+// car-to-car bumping, and orbit gravity.
 import * as THREE from 'three';
 import { sampleAt, wrapS, TRACK_W, LANE } from './track.js';
 
@@ -7,44 +8,86 @@ export const G_TRACK = 16;          // toy-scale gravity on tracks
 const MOTOR = 10, VMAX_MOTOR = 12.5, BRAKE = 22, ROLL = 0.2, DRAG = 0.003;
 const BOOST = 45, VMAX_BOOST = 26, GRIP = 6; // GRIP: little bit of toy "magnet" downforce on normal pieces
 
+// v4 free passing: cars steer sideways across the road.
+export const CAR_HALF_W = 0.5;      // half the car width incl. wheels
+export const CAR_LEN = 1.9;         // car length (bump box)
+export const EDGE = 0.06;           // gap kept between a car and the rail
+export const LAT_MAX = 3.4;         // top sideways speed while steering
+const LAT_ACC = 16, LAT_DAMP = 7;
+
 export function makeCar() {
   return { mode: 'track', s: 0, v: 0, pos: new THREE.Vector3(), vel: new THREE.Vector3(),
     T: new THREE.Vector3(0, 0, -1), U: new THREE.Vector3(0, 1, 0), air: 0, fromIdx: 0, crashT: 0,
-    lastPiece: 0, events: [], lap: 0, laneSide: 1, wantLane: 1, laneLocked: false, laneOff: 0 };
+    lastPiece: 0, events: [], lap: 0, laneSide: 1, wantLane: 1, laneLocked: false, laneOff: 0,
+    // v4
+    lat: 0, latV: 0, rel: 0, pace: 1, idx: 0, ai: false, finished: false, finishTime: null, finishPlace: 0,
+    airLat: 0, bumpCd: 0, gridS: 0, gridLat: 0 };
 }
 
-// Sideways offset of the car's lane at sample q (0 on single track).
-function laneOffset(car, q) { return car.laneLocked ? car.laneSide * LANE * q.lane : 0; }
+// Sideways centre of the road the car is on, measured from the centreline (0 on single track).
+export function laneCenter(car, lane) { return car.laneLocked ? car.laneSide * LANE * lane : 0; }
+// Allowed sideways range [lo, hi] for the car centre at a sample with twin-lane blend `lane`.
+export function latBounds(car, lane) {
+  const c = laneCenter(car, lane), half = Math.max(0.1, TRACK_W / 2 - CAR_HALF_W - EDGE);
+  return [c - half, c + half];
+}
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
-export function resetCar(car, S, s = 0, v = 0) {
+// Place the car on the road from its (s, lat).
+export function placeOnRoad(car, S) {
+  const q = sampleAt(S, car.s);
+  car.laneOff = car.lat;
+  car.pos.copy(q.p).addScaledVector(q.sd, car.lat); car.T.copy(q.t); car.U.copy(q.u);
+  return q;
+}
+
+export function resetCar(car, S, s = 0, v = 0, lat = 0) {
   car.mode = 'track'; car.s = s; car.v = v; car.air = 0; car.crashT = 0; car.events.length = 0; car.offEnd = false; car.finished = false;
+  car.finishTime = null; car.finishPlace = 0; car.bumpCd = 0;
   const q = sampleAt(S, s); car.s = wrapS(S, s);
   car.laneLocked = q.lane > 1e-3; if (car.laneLocked) car.laneSide = car.wantLane;
-  car.laneOff = laneOffset(car, q);
-  car.pos.copy(q.p).addScaledVector(q.sd, car.laneOff); car.T.copy(q.t); car.U.copy(q.u);
+  const [lo, hi] = latBounds(car, q.lane);
+  car.lat = clamp(laneCenter(car, q.lane) + lat, lo, hi); car.latV = 0; car.rel = car.lat - laneCenter(car, q.lane);
+  placeOnRoad(car, S);
   car.vel.copy(q.t).multiplyScalar(v); car.lastPiece = S.piece[q.i];
 }
 
 const gvec = new THREE.Vector3(0, -G_TRACK, 0);
 
-// input: {gas:0..1, brake:0..1}
+// Sideways steering: steer in [-1, 1] (negative = left). Smooth acceleration + damping.
+function stepLateral(car, S, steer, laneBefore, centerBefore) {
+  const q = sampleAt(S, car.s);
+  // follow the lane centre as the twin lanes part / join, keeping the offset within the lane
+  const c1 = laneCenter(car, q.lane);
+  car.lat = c1 + car.rel;
+  const target = clamp(steer || 0, -1, 1) * LAT_MAX;
+  if (steer) car.latV += (target - car.latV) * Math.min(1, LAT_ACC * DT / LAT_MAX * 1.6);
+  else car.latV -= car.latV * Math.min(1, LAT_DAMP * DT);
+  car.lat += car.latV * DT;
+  const [lo, hi] = latBounds(car, q.lane);
+  if (car.lat < lo) { car.lat = lo; if (car.latV < 0) car.latV = 0; }
+  if (car.lat > hi) { car.lat = hi; if (car.latV > 0) car.latV = 0; }
+  car.rel = car.lat - c1;
+}
+
+// input: {gas:0..1, brake:0..1, steer:-1..1}
 export function stepCar(car, S, input) {
   if (car.mode === 'track') {
     const q = sampleAt(S, car.s), i = q.i;
     if (S.gap[i]) { // ran onto an open gap: fly!
-      car.mode = 'air'; car.vel.copy(q.t).multiplyScalar(car.v); car.air = 0; car.fromIdx = i;
+      car.mode = 'air'; car.vel.copy(q.t).multiplyScalar(car.v); car.air = 0; car.fromIdx = i; car.airLat = car.lat;
       car.events.push('launch'); return;
     }
+    const pace = car.pace || 1;
     let a = -G_TRACK * q.t.y - ROLL * car.v - DRAG * car.v * Math.abs(car.v);
     if (car.finished) { input = { gas: 0, brake: car.v > 0.5 ? 1 : 0 }; }
-    if (input.gas && car.v < VMAX_MOTOR) a += MOTOR * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0); // toy motor slips on steep / upside-down track
+    if (input.gas && car.v < VMAX_MOTOR * pace) a += MOTOR * pace * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0); // toy motor slips on steep / upside-down track
     if (input.brake) a -= Math.sign(car.v || 1) * BRAKE * input.brake;
     if (S.boost[i] && car.v < VMAX_BOOST) { a += BOOST; if (!car._boosting) car.events.push('boost'); car._boosting = true; }
     else car._boosting = false;
     car.v += a * DT;
-    // On a twin lane the car's own lane is shorter (inside of a curve) or longer (outside):
-    // progress along the centreline = v / (1 - kSide * offset).
-    const lf = car.laneOff ? Math.min(2, Math.max(0.45, 1 - S.kSide[i] * car.laneOff)) : 1;
+    // Sideways offset changes the path length on curves (inside shorter, outside longer), also on twin lanes.
+    const lf = car.lat ? Math.min(2, Math.max(0.45, 1 - S.kSide[i] * car.lat)) : 1;
     car.s += car.v * DT / lf;
     let wrapped = false;
     if (S.closed) {
@@ -54,13 +97,16 @@ export function stepCar(car, S, input) {
     const q2 = sampleAt(S, car.s);
     const pi = S.piece[q2.i];
     if (pi !== car.lastPiece) { if (S.types[car.lastPiece] === 'loop' && (pi > car.lastPiece || wrapped)) car.events.push('loopDone'); car.lastPiece = pi; }
-    // twin lanes: lock the chosen lane when the Split starts, release it after the Merge
+    // twin lanes: lock the chosen lane when the Split starts, release it after the Merge.
+    // The offset within the lane is kept, so a car steering left naturally ends up on the left lane.
+    const wasLocked = car.laneLocked, cBefore = laneCenter(car, q2.lane);
     if (!car.laneLocked && q2.lane > 1e-3) { car.laneLocked = true; car.laneSide = car.wantLane; car.events.push('split'); }
     else if (car.laneLocked && q2.lane <= 1e-3) { car.laneLocked = false; car.events.push('merge'); }
-    car.laneOff = laneOffset(car, q2);
+    if (wasLocked !== car.laneLocked) car.rel = car.lat - cBefore; // same spot on the road, new lane frame
+    stepLateral(car, S, input.steer, wasLocked, cBefore);
     // normal force per unit mass: N = k*v^2 + g*(y . up)
     const N = S.kUp[q2.i] * car.v * car.v + G_TRACK * q2.u.y + (S.loop[q2.i] ? 0 : GRIP);
-    car.pos.copy(q2.p).addScaledVector(q2.sd, car.laneOff); car.T.copy(q2.t); car.U.copy(q2.u);
+    placeOnRoad(car, S);
     if (S.closed) {
       if (S.laps && !car.finished && car.lap >= S.laps) { car.finished = true; car.events.push('finish'); }
       if (N < 0 && S.loop[q2.i]) { crash(car, 'Too slow for the loop!'); car.vel.copy(q2.t).multiplyScalar(car.v); return; }
@@ -90,13 +136,19 @@ export function stepCar(car, S, input) {
         const d = S.pos[i].distanceToSquared(car.pos);
         if (d < bd) { bd = d; best = i; }
       }
-      if (best >= 0 && bd < 4) {
+      if (best >= 0 && bd < 9) {
         const rel = car.pos.clone().sub(S.pos[best]);
         const h = rel.dot(S.up[best]), lat = Math.abs(rel.dot(S.side[best]));
-        if (h <= 0.02 && h > -1.2 && lat < TRACK_W * 0.75 && car.vel.dot(S.tan[best]) > -2) {
+        const wide = TRACK_W * 0.75 + LANE * S.lane[best];
+        if (h <= 0.02 && h > -1.2 && lat < wide && car.vel.dot(S.tan[best]) > -2) {
           if (S.closed && best < car.fromIdx - 10) { car.lap++; car.events.push('lap'); }
           car.mode = 'track'; car.s = best * S.ds; car.v = Math.max(0, car.vel.dot(S.tan[best]));
           car.lastPiece = S.piece[best];
+          // keep the sideways line the car flew with, clamped onto the road it lands on
+          if (S.lane[best] > 1e-3 && !car.laneLocked) { car.laneLocked = true; car.laneSide = car.wantLane; }
+          const [lo, hi] = latBounds(car, S.lane[best]);
+          car.lat = clamp(car.airLat ?? 0, lo, hi); car.rel = car.lat - laneCenter(car, S.lane[best]); car.latV = 0;
+          placeOnRoad(car, S);
           car.events.push(car.air > 0.35 ? 'landed' : 'reattach');
           return;
         }
@@ -113,6 +165,68 @@ export function stepCar(car, S, input) {
 }
 
 function crash(car, msg) { car.mode = 'crash'; car.crashT = 0; car.crashMsg = msg; car.events.push('crash'); }
+
+// Signed distance from a to b along the track (wrapped on circuits).
+export function trackGap(S, a, b) {
+  let d = b - a;
+  if (S.closed) { d = ((d % S.total) + S.total) % S.total; if (d > S.total / 2) d -= S.total; }
+  return d;
+}
+
+// Car-to-car bumps: gentle separation sideways / along the track plus a mild speed nudge.
+// Returns the list of [i, j] pairs that bumped this step (for sound / effects).
+const BUMP_W = CAR_HALF_W * 2 + 0.04, BUMP_L = CAR_LEN;
+export function resolveBumps(cars, S) {
+  const hits = [];
+  for (let i = 0; i < cars.length; i++) {
+    const a = cars[i]; if (a.bumpCd > 0) a.bumpCd -= DT;
+    if (a.mode !== 'track' && a.mode !== 'done') continue;
+    for (let j = i + 1; j < cars.length; j++) {
+      const b = cars[j];
+      if (b.mode !== 'track' && b.mode !== 'done') continue;
+      if (a.finished || b.finished) continue; // cars that already finished don't block the ones still racing
+      // cars on different decks (overpass) never touch
+      if (Math.abs(a.pos.y - b.pos.y) > 1.0) continue;
+      const ds = trackGap(S, a.s, b.s);          // >0: b ahead of a
+      const dl = b.lat - a.lat;
+      const ol = BUMP_L - Math.abs(ds), ow = BUMP_W - Math.abs(dl);
+      if (ol <= 0 || ow <= 0) continue;
+      hits.push([i, j]);
+      if (ow < ol || Math.abs(ds) < 0.6) {
+        // side-by-side rub: push apart sideways
+        // separate by the overlap; a car pinned against the rail passes its share to the other car,
+        // and sideways speed into the contact is cancelled so steering never fights the bump
+        const sg = dl >= 0 ? 1 : -1; // b is on the +sg side of a
+        const sep = Math.min(ow, 0.12);
+        const ma = shiftLat(a, S, -sg * sep / 2), mb = shiftLat(b, S, sg * sep / 2);
+        if (ma < sep / 2 - 1e-6) shiftLat(b, S, sg * (sep / 2 - ma));
+        if (mb < sep / 2 - 1e-6) shiftLat(a, S, -sg * (sep / 2 - mb));
+        if (a.latV * sg > 0) a.latV = 0;
+        if (b.latV * sg < 0) b.latV = 0;
+      } else {
+        // nose-to-tail: separate along the track, rear car loses a little speed, front gains a little
+        const rear = ds >= 0 ? a : b, front = ds >= 0 ? b : a;
+        const push = Math.min(ol, 0.12) * 0.5;
+        rear.s -= push; front.s += push;
+        if (rear.v > front.v) {
+          const dv = (rear.v - front.v) * 0.35;
+          rear.v -= dv; front.v += dv * 0.6;
+        }
+        // mild deflection: the rear car slides a little to the side it is already offset to
+        if (Math.abs(rear.lat - front.lat) < 0.3) shiftLat(rear, S, (rear.idx % 2 ? 1 : -1) * 0.01);
+      }
+      for (const c of [a, b]) { if (S.closed) c.s = wrapS(S, c.s); else c.s = Math.max(0, c.s); c.rel = c.lat - laneCenter(c, sampleAt(S, c.s).lane); placeOnRoad(c, S); }
+    }
+  }
+  return hits;
+}
+// moves the car sideways by up to d, clamped to the road; returns the distance actually moved
+function shiftLat(car, S, d) {
+  const q = sampleAt(S, car.s), [lo, hi] = latBounds(car, q.lane);
+  const before = car.lat;
+  car.lat = clamp(car.lat + d, lo, hi);
+  return Math.abs(car.lat - before);
+}
 
 // ---------- Orbit gravity (space level) ----------
 // bodies: [{x,y,GM,r}] ; state {x,y,vx,vy}

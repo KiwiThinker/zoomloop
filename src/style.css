@@ -24,7 +24,7 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
 #toast { position: fixed; left: 50%; top: 30%; transform: translate(-50%, -50%) scale(1); font-weight: 900; font-size: 54px; color: #ffd23f; text-shadow: 4px 4px 0 #ff3d00, -2px -2px 0 #1b1b2f; pointer-events: none; z-index: 6; opacity: 0; transition: opacity .25s, transform .25s; font-style: italic; white-space: nowrap; }
 #toast.err { color: #fff; font-size: 34px; text-shadow: 3px 3px 0 #d3243a, -1px -1px 0 #1b1b2f; white-space: normal; text-align: center; width: max-content; max-width: 90vw; }
 #toast.show { opacity: 1; transform: translate(-50%, -50%) scale(1.15); }
-#msg { position: fixed; left: 50%; transform: translateX(-50%); top: 96px; background: rgba(255,255,255,.92); padding: 8px 16px; border-radius: 14px; font-weight: 700; z-index: 4; max-width: 92vw; text-align: center; box-shadow: 0 3px 0 rgba(0,0,0,.1); }
+#msg { position: fixed; left: 50%; transform: translateX(-50%); top: 84px; background: rgba(255,255,255,.92); padding: 8px 16px; border-radius: 14px; font-weight: 700; z-index: 4; max-width: 92vw; text-align: center; box-shadow: 0 3px 0 rgba(0,0,0,.1); }
 #msg:empty { display: none; }
 
 .panel { position: fixed; left: 50%; transform: translateX(-50%); bottom: 12px; background: rgba(255,255,255,.94); border-radius: 20px; padding: 10px; z-index: 5; box-shadow: 0 5px 0 rgba(0,0,0,.12); max-width: calc(100vw - 16px); }
@@ -75,6 +75,26 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
 #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 28px; font-weight: 900; color: #ff6a00; background: #8fd3ff; z-index: 20; }
 .hidden { display: none !important; }
 
+/* v4: AI selector, position, standings */
+.aisel { display: flex; align-items: center; gap: 2px; background: #fff; border: 3px solid #ff6a00; border-radius: 999px; padding: 2px; }
+.aisel button { width: 32px; height: 32px; border-radius: 50%; background: #ff6a00; color: #fff; font-weight: 900; font-size: 20px; line-height: 1; box-shadow: 0 2px 0 #b34700; }
+.aisel button:disabled { opacity: .35; }
+.aisel .aival { min-width: 46px; text-align: center; font-weight: 900; font-size: 18px; color: #1b1b2f; }
+.aisel .aival small { font-size: 11px; margin-left: 3px; color: #ff6a00; }
+.stat.pos span { color: #7dffb0; }
+#standings { position: fixed; right: 18px; top: 146px; display: flex; gap: 4px; z-index: 4; background: rgba(27,27,47,.78); padding: 4px 6px; border-radius: 999px; }
+#standings .sb { display: flex; align-items: center; gap: 2px; color: #fff; font-weight: 800; font-size: 12px; padding: 1px 4px; border-radius: 999px; }
+#standings .sb i { font-style: normal; opacity: .8; }
+#standings .sb b { display: inline-flex; width: 20px; height: 20px; border-radius: 50%; align-items: center; justify-content: center; color: #fff; font-size: 12px; text-shadow: 0 1px 1px rgba(0,0,0,.5); }
+#standings .sb.me { background: #ffd23f; color: #1b1b2f; outline: 2px solid #fff; }
+.standtbl { margin: 8px auto; border-collapse: collapse; font-size: 15px; min-width: 240px; }
+.standtbl td { padding: 3px 10px; text-align: left; border-bottom: 1px solid #eee; }
+.standtbl td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.standtbl tr.me td { background: #fff4c2; font-weight: 900; }
+.standtbl .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+#result .card { max-height: 92vh; overflow: auto; }
+
+
 @media (max-width: 700px) {
   #hud { gap: 6px; padding: 6px 8px; }
   .brand { font-size: 20px; }
@@ -102,6 +122,14 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
   .lane small { font-size: 9px; }
   #toast { font-size: 36px; }
   #toast.err { font-size: 26px; }
+  .aisel { order: 2; margin-left: auto; }
+  .aisel button { width: 30px; height: 30px; }
+  #levelSel { max-width: 140px; }
+  #standings { top: 152px; right: auto; left: 50%; transform: translateX(-50%); max-width: 96vw; flex-wrap: wrap; justify-content: center; }
+  #standings .sb { font-size: 11px; padding: 0 3px; }
+  #standings .sb b { width: 17px; height: 17px; font-size: 11px; }
+  #msg { top: 188px; }
+  .standtbl { font-size: 14px; min-width: 200px; }
   #selInfo { min-width: 0; flex: 1 1 100%; text-align: center; font-size: 12px; }
   .selrow { gap: 6px !important; }
   .segb { padding: 6px 8px; font-size: 12px; }

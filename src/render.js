@@ -110,14 +110,14 @@ function sweep(S, i0, i1, mat, { rails = true, thick = 0.12, lift = 0, widen = 0
 function gate(p, t, color, label) {
   const g = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.4 });
-  const postGeo = new THREE.BoxGeometry(0.2, 2.2, 0.2);
+  const postGeo = new THREE.BoxGeometry(0.2, 2.6, 0.2);
   const side = new THREE.Vector3().crossVectors(t, new THREE.Vector3(0, 1, 0)).normalize();
   for (const sg of [-1, 1]) {
     const post = new THREE.Mesh(postGeo, mat); post.castShadow = true;
-    post.position.copy(p).addScaledVector(side, sg * (TRACK_W / 2 + 0.3)); post.position.y += 1.1; g.add(post);
+    post.position.copy(p).addScaledVector(side, sg * (TRACK_W / 2 + 0.3)); post.position.y += 1.3; g.add(post);
   }
   const bar = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W + 0.9, 0.5, 0.15), label === 'finish' ? MAT.finish : mat);
-  bar.position.copy(p); bar.position.y += 2.2; bar.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, new THREE.Vector3(0, 1, 0), t.clone().negate()));
+  bar.position.copy(p); bar.position.y += 2.6; bar.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, new THREE.Vector3(0, 1, 0), t.clone().negate()));
   bar.castShadow = true; g.add(bar);
   return g;
 }
@@ -183,9 +183,9 @@ export function buildTrackMesh(S) {
     if (pc.type === 'start') group.add(gate(S.pos[a + 4], S.tan[a + 4], 0x2a9df4, 'start'));
     if (pc.type === 'booster') {
       const k = Math.floor((a + b) / 2), tw = S.lane[k] > 0.5;
-      const arch = new THREE.Mesh(new THREE.TorusGeometry(1.15, 0.16, 8, 20, Math.PI), MAT.boost);
+      const arch = new THREE.Mesh(new THREE.TorusGeometry(TRACK_W / 2 + 0.5, 0.16, 8, 20, Math.PI), MAT.boost);
       arch.position.copy(S.pos[k]); arch.lookAt(S.pos[k].clone().add(S.tan[k]));
-      if (tw) arch.scale.set((LANE + 1.15) / 1.15, 1, 1);
+      if (tw) arch.scale.set((LANE + TRACK_W / 2 + 0.5) / (TRACK_W / 2 + 0.5), 1, 1);
       group.add(arch);
       for (const lo of tw ? [-LANE, LANE] : [0]) for (let c = -1; c <= 1; c++) {
         const ch = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.5, 3), new THREE.MeshBasicMaterial({ color: 0xffffff }));
@@ -305,4 +305,40 @@ export function buildCar(color = 0xe8202a) {
   glow.rotation.x = -Math.PI / 2; glow.position.set(0, 0.3, 1.15); glow.visible = false; car.add(glow);
   car.userData.glow = glow;
   return car;
+}
+
+// --- v4: racer numbers, stripes and floating markers -------------------------------
+function numberTex(num, bg, fg) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const g = cv.getContext('2d');
+  g.fillStyle = bg; g.beginPath(); g.arc(32, 32, 30, 0, 7); g.fill();
+  g.fillStyle = fg; g.font = 'bold 40px Trebuchet MS, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(String(num), 32, 35);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+// Dress a car as racer `num`: roof number roundel + side stripe colour.
+export function decorateCar(car, num, stripeColor = 0xffffff) {
+  const tex = numberTex(num, '#ffffff', '#1b1b2f');
+  const roundel = new THREE.Mesh(new THREE.CircleGeometry(0.2, 20), new THREE.MeshBasicMaterial({ map: tex }));
+  roundel.rotation.x = -Math.PI / 2; roundel.position.set(0, 0.6, 0.1); car.add(roundel);
+  const stripe = new THREE.MeshStandardMaterial({ color: stripeColor, roughness: 0.4 });
+  for (const sx of [-0.39, 0.39]) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.08, 1.2), stripe); s.position.set(sx, 0.3, -0.1); car.add(s);
+  }
+  return car;
+}
+// Floating marker above a car: a bobbing arrow for the player, a coloured number badge for rivals.
+export function buildMarker(color, num, isPlayer) {
+  const g = new THREE.Group();
+  if (isPlayer) {
+    const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.55, 4), new THREE.MeshBasicMaterial({ color: 0xffe14d }));
+    arrow.rotation.x = Math.PI; arrow.position.y = 0.3; g.add(arrow);
+  } else {
+    const tex = numberTex(num, '#' + new THREE.Color(color).getHexString(), '#ffffff');
+    // a camera-facing plane rather than a THREE.Sprite: sprites were drawn offset and oversized here
+    const badge = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: tex, depthTest: false, transparent: true, opacity: 0.92 }));
+    badge.userData.badge = true; badge.scale.setScalar(0.62); badge.renderOrder = 5; g.add(badge);
+  }
+  g.userData.base = isPlayer ? 2.0 : 1.7;
+  return g;
 }

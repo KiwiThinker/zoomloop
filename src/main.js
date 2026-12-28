@@ -2,8 +2,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PIECES, PALETTE, validate, buildPath, layout, partnerOf } from './track.js';
-import { DT, makeCar, resetCar, stepCar } from './physics.js';
-import { makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildCar } from './render.js';
+import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad } from './physics.js';
+import { AI_ROSTER, aiDrive } from './ai.js';
+import { makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildCar, decorateCar, buildMarker } from './render.js';
 import { SpaceLevel } from './space.js';
 import { LEVELS } from './levels.js';
 import { sfx, unlockAudio } from './audio.js';
@@ -31,11 +32,14 @@ custom.pieces = store.get('custom', ['start']);
 const G = {
   levelIdx: 0, mode: 'race', score: store.get('score', 0), best: store.get('best', {}),
   S: null, trackMesh: null, ghost: null, ghostType: 'straight', sel: null, hl: null, hist: [], editMode: 'insert',
-  car: makeCar(), carMesh: buildCar(0xe8202a),
+  car: makeCar(), carMesh: decorateCar(buildCar(0xe8202a), 1),
   race: { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0 },
-  input: { gas: 0, brake: 0 }, acc: 0, camHead: new THREE.Vector3(0, 0, -1),
+  input: { gas: 0, brake: 0, steer: 0 }, acc: 0, camHead: new THREE.Vector3(0, 0, -1),
+  aiCount: Math.min(7, Math.max(1, store.get('ai', 3) | 0)), rivals: [], // rivals: AI {car, mesh, marker}
 };
-world.scene.add(G.carMesh);
+G.car.idx = 0; G.car.name = 'You'; G.car.num = 1; G.car.color = 0xe8202a;
+G.cars = [G.car]; G.carMeshes = [G.carMesh]; G.markers = [buildMarker(0xe8202a, 1, true)];
+world.scene.add(G.carMesh); world.scene.add(G.markers[0]);
 window.__zlSpace = space; window.__zl = G; // handy for debugging / automated tests
 G.plan = (t) => planEdit(t); G.screenOf = (i) => { const q = G.S.pos[G.S.pieceStart[i] + 6].clone(); const v = q.project(camera); const r = canvas.getBoundingClientRect(); return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; };
 
@@ -61,7 +65,7 @@ function hud() {
   $('btnRace').classList.toggle('on', G.mode === 'race' || G.mode === 'space');
 }
 const KEYS = {
-  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← →</b> lane at ⋎ splits<br><b>R</b> restart &nbsp; <b>B</b> build',
+  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split lane)<br><b>R</b> restart &nbsp; <b>B</b> build',
   build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split <b>M</b> merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test',
   space: '<b>← →</b> launch angle &nbsp; <b>↑ ↓</b> power<br><b>Space</b> launch / boost &nbsp; <b>R</b> retry',
 };
@@ -70,7 +74,10 @@ function showPanels() {
   $('raceCtl').classList.toggle('hidden', G.mode !== 'race');
   $('spaceCtl').classList.toggle('hidden', G.mode !== 'space');
   $('speedo').classList.toggle('hidden', G.mode !== 'race');
-  $('laneCtl').classList.toggle('hidden', !(G.mode === 'race' && G.S && G.S.hasSplit));
+  $('laneCtl').classList.remove('hidden'); // v4: Left/Right steer everywhere
+  $('aiSel').classList.toggle('hidden', G.mode === 'space');
+  $('standings').classList.toggle('hidden', G.mode !== 'race');
+  document.querySelector('.stat.pos').classList.toggle('hidden', G.mode !== 'race');
   $('keys').innerHTML = KEYS[G.mode];
   hud();
 }
@@ -282,6 +289,7 @@ function enterBuild() {
   G.mode = 'build'; hideResult(); setTrackSceneVisible(true);
   rebuildTrack(); controls.enabled = true; world.grid.visible = true;
   G.carMesh.visible = true; resetCar(G.car, G.S, 0, 0); placeCarMesh(true);
+  setRivalsVisible(false);
   frameBuildCamera(); showPanels(); afterEdit(); $('time').textContent = '0.00';
 }
 function enterRace() {
@@ -291,13 +299,14 @@ function enterRace() {
   rebuildTrack(); showPanels(); restartRace();
 }
 function restartRace() {
-  const R = G.race; Object.assign(R, { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0 });
-  G.car.lap = 0; G.car.wantLane = 1; G.laneManual = false;
-  resetCar(G.car, G.S, 0, 0); placeCarMesh(true); snapCam();
+  const R = G.race; Object.assign(R, { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0, finishCount: 0, resultsShown: false, playerFinishT: null });
+  G.laneManual = false;
+  setupGrid(); placeCarMesh(true); snapCam();
   const fin = level().pieces[level().pieces.length - 1] === 'finish';
   const split = G.S.hasSplit ? ' At ⋎ splits pick a lane with ← → (inside lane on a curve is shorter!).' : '';
-  msg(G.S.closed ? `Circuit! ${G.S.laps} laps. Hold ▶ Gas (↑) to go!${split}`
-    : fin ? 'Hold ▶ Gas (↑) to go! Boosters ⚡ give speed — loops need it.' + split : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.');
+  const rivals = ` ${G.aiCount} AI rival${G.aiCount > 1 ? 's' : ''}: steer ← → to pass.`;
+  msg((G.S.closed ? `Circuit, ${G.S.laps} laps! Hold ▶ Gas (↑) to go!`
+    : fin ? 'Hold ▶ Gas (↑) to go!' : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.') + (fin || G.S.closed ? rivals : ''));
   updateLaneUI();
   hideResult(); hud();
 }
@@ -323,51 +332,226 @@ $('resAgain').onclick = () => { hideResult(); G.mode === 'space' ? enterSpace() 
 $('resNext').onclick = () => { loadLevel((G.levelIdx + 1) % LEVELS.length); };
 $('resBuild').onclick = () => enterBuild();
 
+const ORD = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
+function recordFinish(car) {
+  const R = G.race;
+  if (car.finishTime != null) return;
+  car.finishTime = R.time; car.finishPlace = ++R.finishCount;
+}
+function standingsTable() {
+  const order = raceOrder();
+  const rows = order.map((c, k) => {
+    const place = c.finishPlace || (k + 1);
+    const t = c.finishTime != null ? fmt(c.finishTime) : '<i>racing…</i>';
+    const col = '#' + c.color.toString(16).padStart(6, '0');
+    return `<tr class="${c.idx === 0 ? 'me' : ''}"><td>${ORD[place - 1] || place}</td><td><span class="dot" style="background:${col}"></span>${c.idx === 0 ? 'You' : `${c.name} #${c.num}`}</td><td>${t}</td></tr>`;
+  }).join('');
+  return `<table class="standtbl"><tbody>${rows}</tbody></table>`;
+}
 function finishRace() {
-  const R = G.race; R.state = 'done'; sfx('win');
+  const R = G.race; R.state = 'done'; R.playerFinishT = R.time; sfx('win');
   const t = R.time, key = bestKey(), prev = G.best[key];
   const newBest = prev == null || t < prev; if (newBest) G.best[key] = t;
-  const pts = Math.max(100, Math.round(2000 - t * 80)) + R.loops * 100 + R.jumps * 150 + R.boosts * 25 - R.respawns * 100;
+  const place = G.car.finishPlace || 1, n = G.cars.length;
+  const bonus = Math.max(0, (n - place)) * 150 + (place === 1 ? 500 : 0);
+  const pts = Math.max(100, Math.round(2000 - t * 80)) + R.loops * 100 + R.jumps * 150 + R.boosts * 25 - R.respawns * 100 + bonus;
   G.score += Math.max(50, pts); store.set('score', G.score); store.set('best', G.best);
-  showResult(newBest ? 'New best! 🏆' : 'Finished! 🏁',
-    `Time <b>${fmt(t)}</b> (best ${fmt(G.best[key])})${G.S.closed ? ` · ${G.S.laps} laps` : ''}<br>Loops ${R.loops} · Jumps ${R.jumps} · Boosts ${R.boosts}${R.respawns ? ` · Crashes ${R.respawns}` : ''}<br>+${Math.max(50, pts)} points`);
+  R.pts = Math.max(50, pts); R.newBest = newBest;
+  showRaceResult();
   hud();
 }
+function showRaceResult() {
+  const R = G.race, t = R.playerFinishT, place = G.car.finishPlace || 1, n = G.cars.length;
+  const title = place === 1 ? (R.newBest ? 'You won! New best! 🏆' : 'You won! 🏆') : `${ORD[place - 1]} place! 🏁`;
+  showResult(title,
+    `Finished <b>${ORD[place - 1]}</b> of ${n} · Time <b>${fmt(t)}</b> (best ${fmt(G.best[bestKey()])})${G.S.closed ? ` · ${G.S.laps} laps` : ''}<br>${standingsTable()}Loops ${R.loops} · Jumps ${R.jumps} · Boosts ${R.boosts}${R.respawns ? ` · Crashes ${R.respawns}` : ''} · +${R.pts} points`);
+}
+
+// ---------- v4: rivals, grid, standings ----------
+function setRivalsVisible(v) {
+  G.rivals.forEach((r) => { r.mesh.visible = v; r.marker.visible = v; });
+  G.markers[0].visible = v && G.mode === 'race';
+}
+function syncRivals() {
+  // make sure there are exactly aiCount AI cars
+  while (G.rivals.length > G.aiCount) {
+    const r = G.rivals.pop(); world.scene.remove(r.mesh); world.scene.remove(r.marker);
+  }
+  while (G.rivals.length < G.aiCount) {
+    const k = G.rivals.length, P = AI_ROSTER[k];
+    const car = makeCar(); car.idx = k + 1; car.ai = true; car.prof = P; car.name = P.name; car.num = P.num; car.color = P.color;
+    car.prefRel = ((k % 3) - 1) * 0.35;
+    const mesh = decorateCar(buildCar(P.color), P.num, 0xffffff);
+    const marker = buildMarker(P.color, P.num, false);
+    world.scene.add(mesh); world.scene.add(marker);
+    G.rivals.push({ car, mesh, marker });
+  }
+  G.cars = [G.car].concat(G.rivals.map((r) => r.car));
+  G.carMeshes = [G.carMesh].concat(G.rivals.map((r) => r.mesh));
+  G.markers = [G.markers[0]].concat(G.rivals.map((r) => r.marker));
+}
+// Staggered starting grid: two columns, rows going back from the start line area.
+function setupGrid() {
+  syncRivals();
+  const n = G.cars.length, S = G.S;
+  // staggered two-column grid starting just after s = 0, so every car gets the full run-up to the first
+  // booster / loop. The player starts on the back row (left); rivals line up ahead, 2.3 apart per row.
+  const slot = (k) => ({ row: Math.floor(k / 2), col: k % 2 === 0 ? -0.62 : 0.62 });
+  G.cars.forEach((car, i) => {
+    const k = i === 0 ? n - 1 : i - 1; // player takes the last grid slot
+    const { row, col } = slot(k);
+    car.lap = 0; car.wantLane = 1; car.laneManual = false; car.pace = 1; car.splitCount = 0; car.aiSplitFor = -1; car.passT = 0;
+    car.gridS = 0.6 + row * 2.3; car.gridLat = col;
+    resetCar(car, S, car.gridS, 0, col);
+  });
+  setRivalsVisible(G.mode === 'race');
+  updateRaceHud();
+}
+function progressOf(car) {
+  const S = G.S;
+  let s = car.s;
+  if (car.mode === 'air' || car.mode === 'crash') { // estimate from position while off the road
+    s = car.s;
+  }
+  return car.lap * S.total + s;
+}
+function raceOrder() {
+  return G.cars.slice().sort((a, b) => {
+    const af = a.finishTime != null, bf = b.finishTime != null;
+    if (af && bf) return a.finishPlace - b.finishPlace;
+    if (af) return -1;
+    if (bf) return 1;
+    return progressOf(b) - progressOf(a);
+  });
+}
+function playerRank() { return raceOrder().indexOf(G.car) + 1; }
+let hudTick = 0;
+function updateRaceHud() {
+  if (G.mode !== 'race' || !G.S) return;
+  const order = raceOrder(), n = G.cars.length;
+  const rank = G.car.finishPlace || (order.indexOf(G.car) + 1);
+  $('pos').textContent = `${rank}/${n}`;
+  const lapStat = $('lapStat');
+  if (G.S.closed) { lapStat.classList.remove('hidden'); $('lap').textContent = `${Math.min(G.S.laps, G.car.lap + 1)}/${G.S.laps}`; }
+  else lapStat.classList.add('hidden');
+  $('aiCount').textContent = G.aiCount;
+  $('aiMinus').disabled = G.aiCount <= 1; $('aiPlus').disabled = G.aiCount >= 7;
+  const strip = $('standings');
+  strip.innerHTML = order.map((c, k) => {
+    const col = '#' + c.color.toString(16).padStart(6, '0');
+    const place = c.finishPlace || (k + 1);
+    return `<span class="sb${c.idx === 0 ? ' me' : ''}" title="${c.idx === 0 ? 'You' : c.name}"><i>${place}</i><b style="background:${col}">${c.num}</b></span>`;
+  }).join('');
+}
+function setAiCount(n) {
+  n = Math.min(7, Math.max(1, n | 0));
+  if (n === G.aiCount) return;
+  G.aiCount = n; store.set('ai', n);
+  $('aiCount').textContent = n;
+  if (G.mode === 'race') { restartRace(); toast(`${n} AI car${n > 1 ? 's' : ''}`); }
+  else syncRivals();
+}
+$('aiMinus').onclick = () => { unlockAudio(); setAiCount(G.aiCount - 1); };
+$('aiPlus').onclick = () => { unlockAudio(); setAiCount(G.aiCount + 1); };
 
 // ---------- race simulation ----------
+function S_types_loop(car) { return G.S.types[car.lastPiece] === 'loop'; }
+function respawn(car) {
+  // go back to the start of the previous piece, and further back past any booster just before a loop,
+  // so the respawn push is always enough to clear the loop again
+  let p = Math.max(0, car.lastPiece - 1);
+  if (S_types_loop(car) ) { let q = p; while (q > 0 && p - q < 3 && G.S.types[q] !== 'booster') q--; if (G.S.types[q] === 'booster') p = q; }
+  let s = (G.S.pieceStart[p] || 0) * G.S.ds;
+  const lat = car.lat;
+  const lap = car.lap;
+  resetCar(car, G.S, s, 19, 0);
+  car.lap = lap;
+  return lat;
+}
 function stepRace() {
-  const R = G.race, car = G.car;
+  const R = G.race, car = G.car, S = G.S;
   if (R.state === 'ready') { if (G.input.gas) { R.state = 'go'; toast('GO!'); sfx('go'); msg(''); } else return; }
   if (R.state !== 'go' && R.state !== 'done') return;
-  if (R.state === 'done') { stepCar(car, G.S, { gas: 0, brake: 1 }); car.events.length = 0; return; }
   R.time += DT;
-  stepCar(car, G.S, G.input);
+  const racing = R.state === 'go';
+  for (const c of G.cars) {
+    let input;
+    if (c.idx === 0) input = racing ? G.input : { gas: 0, brake: 1, steer: 0 };
+    else input = aiDrive(c, G.cars, S, R.time);
+    if (c.finished && c.mode === 'track') input = { gas: 0, brake: c.v > 0.5 ? 1 : 0, steer: 0 };
+    stepCar(c, S, input);
+  }
+  const hits = resolveBumps(G.cars, S);
+  if (hits.some(([i, j]) => i === 0 || j === 0) && G.car.bumpCd <= 0) { G.car.bumpCd = 0.5; }
+
+  // player events (sounds, toasts, scoring)
   for (const e of car.events) {
-    if (e === 'boost') { R.boosts++; toast('BOOST!'); sfx('boost'); }
-    if (e === 'loopDone') { R.loops++; toast('LOOP!'); sfx('loop'); }
+    if (e === 'boost') { if (racing) R.boosts++; toast('BOOST!'); sfx('boost'); }
+    if (e === 'loopDone') { if (racing) R.loops++; toast('LOOP!'); sfx('loop'); }
     if (e === 'launch') R.inJump = true;
-    if (e === 'landed' || (e === 'reattach' && R.inJump)) { R.inJump = false; R.jumps++; toast('BIG AIR!'); sfx('land'); }
+    if (e === 'landed' || (e === 'reattach' && R.inJump)) { R.inJump = false; if (racing) R.jumps++; toast('BIG AIR!'); sfx('land'); }
     if (e === 'launch') sfx('jump');
     if (e === 'crash') { toast('CRASH!'); sfx('crash'); msg(car.crashMsg + ' Respawning…'); }
-    if (e === 'lap' && !car.finished && car.lap < G.S.laps) { toast(`LAP ${car.lap + 1}/${G.S.laps}`); sfx('loop'); msg(`Lap ${car.lap + 1} of ${G.S.laps}`); }
+    if (e === 'lap' && !car.finished && car.lap < S.laps) { toast(`LAP ${car.lap + 1}/${S.laps}`); sfx('loop'); msg(`Lap ${car.lap + 1} of ${S.laps}`); }
     if (e === 'split') { toast(car.laneSide < 0 ? '← LEFT LANE' : 'RIGHT LANE →'); }
-    if (e === 'merge') { if (!G.laneManual) car.wantLane = -car.wantLane; G.laneManual = false; updateLaneUI(); } // alternate by default
-    if (e === 'finish') finishRace();
+    if (e === 'merge') { if (!car.laneManual) car.wantLane = -car.wantLane; car.laneManual = false; G.laneManual = false; updateLaneUI(); } // alternate by default
+    if (e === 'finish') { recordFinish(car); if (racing) finishRace(); }
   }
   car.events.length = 0;
+  // AI events
+  for (const c of G.rivals.map((r) => r.car)) {
+    for (const e of c.events) {
+      if (e === 'merge') { c.splitCount++; if (!c.laneManual) c.wantLane = -c.wantLane; }
+      if (e === 'finish') recordFinish(c);
+    }
+    c.events.length = 0;
+    if (c.mode === 'crash' && c.crashT > 1.3) respawn(c);
+  }
   if (car.mode === 'crash' && car.crashT > 1.3) {
-    R.respawns++;
-    const p = Math.max(0, car.lastPiece - 1);
-    let s = (G.S.pieceStart[p] || 0) * G.S.ds;
-    resetCar(car, G.S, s, 17); placeCarMesh(true); snapCam(); msg("Back on track with a helpful push!");
+    if (racing) R.respawns++;
+    respawn(car); placeCarMesh(true); snapCam(); msg("Back on track with a helpful push!");
     setTimeout(() => { if (G.race.state === 'go' && G.car.mode === 'track') msg(''); }, 1800);
   }
+  // after the player finishes, let rivals finish too, then refresh the results table
+  if (R.state === 'done' && !R.resultsShown) {
+    const allDone = G.cars.every((c) => c.finishTime != null);
+    if (allDone || R.time - R.playerFinishT > 25) {
+      // cars still racing are ranked by progress; give them an estimated time
+      R.resultsShown = true;
+    }
+    if ((hudTick++ % 15) === 0 || R.resultsShown) showRaceResult();
+  }
+  if ((hudTick++ % 6) === 0) updateRaceHud();
 }
 
 // ---------- car + camera visuals ----------
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _side = new THREE.Vector3();
 function placeCarMesh(snap) {
-  const car = G.car, mesh = G.carMesh;
+  placeOne(G.car, G.carMesh, snap);
+  G.markers[0].visible = G.mode === 'race';
+  placeMarker(G.markers[0], G.carMesh);
+  if (G.mode === 'race') G.rivals.forEach((r, k) => {
+    placeOne(r.car, r.mesh, snap); placeMarker(r.marker, r.mesh); r.mesh.userData.glow.visible = !!r.car._boosting;
+    r.marker.visible = r.mesh.visible;
+    // hide a rival's badge when its car is beside / behind the chase camera or right at the bottom edge,
+    // where the badge would float over the grass or the controls with its car out of view
+    const ndc = r.mesh.position.clone().project(camera);
+    if (ndc.z > 1 || ndc.y < -0.82) r.marker.visible = false;
+  });
+}
+function placeMarker(marker, mesh) {
+  marker.position.copy(mesh.position); marker.position.y += marker.userData.base + 0.12 * Math.sin(performance.now() / 250);
+  marker.quaternion.identity();
+  const badge = marker.children[0];
+  if (badge && badge.userData.badge) {
+    badge.quaternion.copy(camera.quaternion); // face the camera
+    // keep number badges a steady on-screen size: cars near the chase camera (rivals ahead on the grid)
+    // would otherwise get huge badges that cover the road and the cars
+    const dist = camera.position.distanceTo(marker.position);
+    badge.scale.setScalar(0.62 * Math.min(1.15, Math.max(0.55, dist / 9)));
+  } else if (badge && badge.isMesh) marker.rotation.y = performance.now() / 600;
+}
+function placeOne(car, mesh, snap) {
   if (car.mode === 'track' || car.mode === 'done') {
     _side.crossVectors(car.T, car.U).normalize();
     _m.makeBasis(_side, car.U, car.T.clone().negate()); _q.setFromRotationMatrix(_m);
@@ -442,7 +626,7 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 window.addEventListener('blur', () => keys.clear());
-const touch = { gas: false, brake: false };
+const touch = { gas: false, brake: false, left: false, right: false };
 function hold(btn, name) {
   const on = (e) => { e.preventDefault(); unlockAudio(); touch[name] = true; btn.classList.add('down'); };
   const off = () => { touch[name] = false; btn.classList.remove('down'); };
@@ -452,14 +636,19 @@ function hold(btn, name) {
 hold($('btnGas'), 'gas'); hold($('btnBrake'), 'brake');
 // twin lanes: choose which lane to take at the next Split (locked while on the split lanes)
 function chooseLane(side) {
-  G.car.wantLane = side; G.laneManual = true; updateLaneUI();
+  G.car.wantLane = side; G.car.laneManual = true; G.laneManual = true; updateLaneUI();
   if (G.car.laneLocked && G.car.laneSide !== side) toast('Lane set for the next split');
 }
 function updateLaneUI() {
-  $('btnLaneL').classList.toggle('on', G.car.wantLane < 0); $('btnLaneR').classList.toggle('on', G.car.wantLane > 0);
+  $('btnLaneL').classList.toggle('on', touch.left); $('btnLaneR').classList.toggle('on', touch.right);
 }
-$('btnLaneL').addEventListener('pointerdown', (e) => { e.preventDefault(); chooseLane(-1); });
-$('btnLaneR').addEventListener('pointerdown', (e) => { e.preventDefault(); chooseLane(1); });
+// Left/Right touch buttons: hold to steer; the press also picks that side for the next Split.
+for (const [id, name, side] of [['btnLaneL', 'left', -1], ['btnLaneR', 'right', 1]]) {
+  const b = $(id);
+  b.addEventListener('pointerdown', (e) => { e.preventDefault(); unlockAudio(); touch[name] = true; chooseLane(side); });
+  const off = () => { touch[name] = false; updateLaneUI(); };
+  b.addEventListener('pointerup', off); b.addEventListener('pointerleave', off); b.addEventListener('pointercancel', off);
+}
 document.querySelectorAll('#spaceCtl .sm').forEach((b) => b.addEventListener('pointerdown', (e) => {
   e.preventDefault(); space.adjust(+(b.dataset.a || 0), +(b.dataset.p || 0));
 }));
@@ -467,6 +656,8 @@ $('btnLaunch').addEventListener('pointerdown', (e) => { e.preventDefault(); unlo
 function readInput() {
   G.input.gas = (touch.gas || keys.has('arrowup') || keys.has('w') || keys.has(' ')) ? 1 : 0;
   G.input.brake = (touch.brake || keys.has('arrowdown') || keys.has('s')) ? 1 : 0;
+  const L = touch.left || keys.has('arrowleft') || keys.has('a'), Rr = touch.right || keys.has('arrowright') || keys.has('d');
+  G.input.steer = G.mode === 'race' ? (L ? -1 : 0) + (Rr ? 1 : 0) : 0;
 }
 function spaceAction() {
   if (space.state === 'won' || space.state === 'lost') { enterSpace(); return; }
@@ -517,6 +708,8 @@ function frame(now) {
       $('spd').textContent = Math.round(Math.abs(G.car.mode === 'track' ? G.car.v : G.car.vel.length()) * 12);
       G.carMesh.userData.glow.visible = !!G.car._boosting;
       G.carMesh.userData.wheels.forEach((w) => (w.rotation.x -= G.car.v * dt / 0.17));
+      G.rivals.forEach((r) => r.mesh.userData.wheels.forEach((w) => (w.rotation.x -= r.car.v * dt / 0.17)));
+      if (G.race.state === 'ready') placeCarMesh(false);
     } else {
       controls.update();
       if (G.hl) { const tt = now / 1000; G.hl.userData.mat.opacity = 0.55 + 0.25 * Math.sin(tt * 5); G.hl.userData.arrow.position.y = G.hl.userData.arrow.userData.baseY + 0.25 * Math.sin(tt * 4); G.hl.userData.arrow.rotation.y = tt * 2; }
@@ -526,6 +719,7 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
+syncRivals();
 loadLevel(0);
 $('loading').remove();
 requestAnimationFrame(frame);

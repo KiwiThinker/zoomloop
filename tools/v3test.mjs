@@ -18,7 +18,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v3', T('body data-build = v3'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v4', T('body data-build = v4'));
   const pcs = () => page.evaluate(() => window.__zl.S.types.join(','));
   const pal = async (t) => { await page.locator(`.piece[data-type="${t}"]`).scrollIntoViewIfNeeded(); await page.locator(`.piece[data-type="${t}"]`).click(); await page.waitForTimeout(60); };
   const shot = (n) => page.screenshot({ path: `${OUT}${tag}-v3-${n}.png` });

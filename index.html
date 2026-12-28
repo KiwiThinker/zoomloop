@@ -13,13 +13,20 @@
 } }
 </script>
 </head>
-<body data-build="v3">
+<body data-build="v4">
 <canvas id="game"></canvas>
 
 <header id="hud">
   <div class="brand">Zoom<span>Loop</span></div>
   <select id="levelSel" aria-label="Level"></select>
+  <div id="aiSel" class="aisel" role="group" aria-label="AI opponents">
+    <button id="aiMinus" aria-label="Fewer AI cars">−</button>
+    <span class="aival"><b id="aiCount">3</b><small>AI</small></span>
+    <button id="aiPlus" aria-label="More AI cars">+</button>
+  </div>
   <div class="stats">
+    <div class="stat pos"><b>Pos</b><span id="pos">1/4</span></div>
+    <div class="stat lap" id="lapStat"><b>Lap</b><span id="lap">1/3</span></div>
     <div class="stat"><b>Level</b><span id="lvl">1</span></div>
     <div class="stat"><b>Score</b><span id="score">0</span></div>
     <div class="stat"><b>Time</b><span id="time">0.00</span></div>
@@ -32,6 +39,7 @@
   </div>
 </header>
 
+<div id="standings" class="hidden" aria-label="Standings"></div>
 <div id="speedo"><span id="spd">0</span><small>km/h</small></div>
 <div id="toast"></div>
 <div id="msg"></div>
@@ -60,8 +68,8 @@
 <div id="raceCtl" class="ctl hidden">
   <button id="btnBrake" class="big brake">◀<small>Brake</small></button>
   <div id="laneCtl" class="lanes hidden">
-    <button id="btnLaneL" class="lane">◀<small>Left lane</small></button>
-    <button id="btnLaneR" class="lane on">▶<small>Right lane</small></button>
+    <button id="btnLaneL" class="lane">◀<small>Steer left</small></button>
+    <button id="btnLaneR" class="lane">▶<small>Steer right</small></button>
   </div>
   <button id="btnGas" class="big gas">▶<small>Gas</small></button>
 </div>
@@ -82,7 +90,7 @@
     <h2 id="resTitle">Finished!</h2>
     <p id="resBody"></p>
     <div class="row">
-      <button id="resAgain" class="pill hot">↻ Again</button>
+      <button id="resAgain" class="pill hot">↻ Play Again</button>
       <button id="resNext" class="pill">Next level ▶</button>
       <button id="resBuild" class="pill">🔧 Build</button>
     </div>
