@@ -12,7 +12,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v5', T('body data-build = v5'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
   const pcs = () => page.evaluate(() => window.__zl.S.types.join(','));
   const sel = () => page.evaluate(() => window.__zl.sel);
   const lvl = () => page.evaluate(() => document.getElementById('levelSel').selectedOptions[0].textContent);
@@ -28,7 +28,7 @@ async function run(w, h, tag, mobile) {
   let now = (await pcs()).split(',');
   ok(now.length === before.length + 1 && now[now.length - 1] === 'finish' && now[now.length - 2] === 'straight', T('palette with Finish present inserts before Finish'));
   ok((await lvl()).includes('My Track'), T('editing starter saves to My Track'));
-  ok(await page.evaluate(() => JSON.parse(localStorage.getItem('zoomloop.custom')).length) === now.length, T('My Track persisted'));
+  ok(await page.evaluate(() => JSON.parse(localStorage.getItem('zoomloop.custom')).main.length) === now.length, T('My Track persisted'));
   await page.click('#btnUndo'); ok((await pcs()) === before.join(','), T('undo of insert'));
   await page.click('#btnUndo').catch(() => {}); // starter: nothing more to undo -> disabled
   await page.waitForTimeout(200);

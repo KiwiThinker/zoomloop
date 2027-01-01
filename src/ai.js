@@ -30,19 +30,20 @@ function look(seg, s, dist) {
   return { kSide, loop, gap, laneMax, kUpMin };
 }
 
-// Score a fork branch for an AI driver based on length, boosters, and risk (loops/jumps).
-function branchScore(branchSeg, prof) {
-  const len = branchSeg.total || 1;
+// Score a fork branch for an AI driver based on relative length, boosters, and risk (loops/jumps).
+function branchScore(branchSeg, otherSeg, prof) {
+  const len = branchSeg.total || 1, otherLen = otherSeg.total || 1;
   let loops = 0, jumps = 0, boosts = 0;
   for (const t of branchSeg.types) {
     if (t === 'loop') loops++;
     if (t === 'jump') jumps++;
     if (t === 'booster') boosts++;
   }
-  const risk = loops * 1.0 + jumps * 0.8;
-  // Aggressive/high-skill drivers like shorter, riskier, boost-heavy routes; calmer drivers prefer safer routes
-  const speedAppeal = -len * 0.04 + boosts * 0.35;
-  const riskAppeal = (prof.aggr - 0.72) * 2.2 * risk;
+  const risk = loops * 1.1 + jumps * 0.8;
+  // Normalized length edge (capped so a loop's extra circumference doesn't make every driver ignore it)
+  const lenEdge = Math.max(-0.35, Math.min(0.35, (otherLen - len) / Math.max(10, otherLen) * 1.2));
+  const speedAppeal = lenEdge + boosts * 0.2;
+  const riskAppeal = (prof.aggr - 0.72) * 1.8 * risk;
   return speedAppeal + riskAppeal;
 }
 
@@ -114,10 +115,10 @@ export function aiDrive(car, cars, S, raceTime) {
   if (S.isFork && car.seg === 'trunk') {
     const distToSplit = seg.total - car.s;
     if (distToSplit < 9 && car.aiSplitFor !== car.splitCount) {
-      const sL = branchScore(S.branches.left, P);
-      const sR = branchScore(S.branches.right, P);
+      const sL = branchScore(S.branches.left, S.branches.right, P);
+      const sR = branchScore(S.branches.right, S.branches.left, P);
       // Mix personality score with deterministic variety across drivers & laps so both routes see traffic
-      const bias = ((P.num + car.splitCount) % 2 === 0 ? 0.35 : -0.35);
+      const bias = ((P.num + car.splitCount) % 2 === 0 ? 0.65 : -0.65);
       const pick = (sL + bias) >= sR ? -1 : 1;
       car.wantLane = pick;
       car.aiSplitFor = car.splitCount;

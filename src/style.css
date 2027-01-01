@@ -172,3 +172,8 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
   .gapinfo { font-size: 11px; padding: 4px 8px; }
   #splitArrow { top: 184px; font-size: 13px; padding: 5px 12px; }
 }
+
+@media (min-width: 701px) {
+  #keys { max-width: 340px; line-height: 1.45; }
+  #msg { max-width: 520px; }
+}

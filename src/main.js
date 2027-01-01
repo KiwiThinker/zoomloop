@@ -984,7 +984,7 @@ export function loopCurvatureLift(kUp) {
   if (k <= 0.01) return 0.015;
   const R = 1 / k;
   const sag = (z) => (z < R ? R - Math.sqrt(R * R - z * z) : z * z * k * 0.5);
-  return Math.max(sag(0.58), sag(1.04) - 0.18) + 0.025;
+  return Math.max(sag(0.58), sag(1.04) - 0.18) + 0.032;
 }
 
 function placeCarMesh(snap) {
@@ -1137,13 +1137,16 @@ function updateChaseCam(dt) {
   const loopInfo = findNearbyLoop();
   if (loopInfo) {
     G.activeLoopInfo = loopInfo;
-    G.loopCamBlend = Math.min(1, G.loopCamBlend + dt * 3.2);
+    G.loopCamBlend = Math.min(1, G.loopCamBlend + dt * 2.2);
   } else {
-    G.loopCamBlend = Math.max(0, G.loopCamBlend - dt * 2.4);
+    G.loopCamBlend = Math.max(0, G.loopCamBlend - dt * 2.0);
   }
 
-  const c = chaseTarget(), k = Math.min(1, dt * 5.5);
-  camera.position.lerp(c.pos, k);
+  const c = chaseTarget(), k = 1 - Math.exp(-dt * 4.5);
+  const step = c.pos.clone().sub(camera.position).multiplyScalar(k);
+  const maxStep = 22 * dt; // smooth speed cap even under low-FPS software rendering
+  if (step.length() > maxStep) step.setLength(maxStep);
+  camera.position.add(step);
   enforceCameraClearance(camera.position);
   camLook.lerp(c.look, Math.min(1, dt * 8));
   camera.lookAt(camLook);

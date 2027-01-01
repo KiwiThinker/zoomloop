@@ -49,7 +49,7 @@ async function session(w, h, tag, mobile) {
   console.log(tag, 'custom', await page.evaluate(() => JSON.stringify(window.__zl.race)));
   // loop failure check: tap gas briefly on level 1 -> too slow for loop
   // space level
-  await page.selectOption('#levelSel', '3');
+  await page.selectOption('#levelSel', '5');
   await page.waitForTimeout(800);
   // aim 26 power 8.4 is a winner: from 32/9.0 -> angle -6 (2 presses), power -0.6? adjust via evaluate for determinism
   await page.evaluate(() => { const sp = window.__zlSpace; });

@@ -33,11 +33,11 @@ const setCustom = (page, pcs) => page.evaluate((p) => { localStorage.setItem('zo
 {
   const { ctx, page, tag } = await open(1440, 900, false);
   const T = (m) => '[' + tag + '] ' + m;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v5', T('body data-build = v5'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
 
   const straight = ['start', ...Array(40).fill('straight'), 'finish'];
   await setCustom(page, straight); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
-  await page.selectOption('#levelSel', '4'); await page.waitForTimeout(300);
+  await page.selectOption('#levelSel', '6'); await page.waitForTimeout(300);
   await page.evaluate(() => { window.__zl.aiCount = 7; });
   await page.click('#btnRestart'); await page.waitForTimeout(200);
   ok(await page.evaluate(() => window.__zl.S.types.length) === 42, T('long straight custom track loaded'));
@@ -166,7 +166,7 @@ for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]]) {
   const T = (m) => '[' + tag + '] ' + m;
   const pcs = bigTrack();
   await setCustom(page, pcs); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
-  await page.selectOption('#levelSel', '4'); await page.waitForTimeout(300);
+  await page.selectOption('#levelSel', '6'); await page.waitForTimeout(300);
   await page.click('#btnBuild'); await page.waitForTimeout(800);
   const n = await page.evaluate(() => window.__zl.S.types.length);
   ok(n >= 60, T('big custom track in build mode: ' + n + ' pieces'));

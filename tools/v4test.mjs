@@ -14,7 +14,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v5', T('body data-build = v5'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
   const cars = () => page.evaluate(() => window.__zl.cars.map((c) => ({ num: c.num, s: c.s, lat: c.lat, v: c.v, mode: c.mode, lap: c.lap, ai: c.ai, color: c.color, fin: c.finishTime, place: c.finishPlace })));
   const gas = async (down) => { if (mobile) await page.locator('#btnGas').dispatchEvent(down ? 'pointerdown' : 'pointerup'); else if (down) await page.keyboard.down('ArrowUp'); else await page.keyboard.up('ArrowUp'); };
   const shot = (n) => page.screenshot({ path: `${OUT}${n}` });
@@ -185,7 +185,10 @@ async function run(w, h, tag, mobile) {
   // split / merge with AI
   await page.click('#resBuild').catch(() => {}); await page.waitForTimeout(200);
   await page.click('#btnBuild'); await page.click('#btnNew');
-  for (const t of ['straight', 'split', 'straight', 'booster', 'rampUp', 'curveL', 'rampDown', 'merge', 'straight', 'finish']) { await page.locator(`.piece[data-type="${t}"]`).scrollIntoViewIfNeeded(); await page.click(`.piece[data-type="${t}"]`); await page.waitForTimeout(50); }
+  const addP = async (t) => { await page.locator(`.piece[data-type="${t}"]`).scrollIntoViewIfNeeded(); await page.click(`.piece[data-type="${t}"]`); await page.waitForTimeout(50); };
+  for (const t of ['straight', 'split', 'straight', 'booster', 'rampUp', 'curveL', 'rampDown']) await addP(t);
+  await page.click('#tabRight'); await page.waitForTimeout(60);
+  for (const t of ['straight', 'booster', 'rampUp', 'curveL', 'rampDown', 'merge', 'straight', 'finish']) await addP(t);
   await page.click('#btnTest'); await page.waitForTimeout(300);
   if (mobile) await page.locator('#btnLaneL').dispatchEvent('pointerdown'); else await page.keyboard.press('ArrowLeft');
   if (mobile) await page.locator('#btnLaneL').dispatchEvent('pointerup');
@@ -208,7 +211,7 @@ async function run(w, h, tag, mobile) {
   await shot(mobile ? 'v4-mobile-390-split.png' : 'v4-desktop-1440-split.png');
 
   // Orbit Hop
-  await page.selectOption('#levelSel', '3'); await page.waitForTimeout(800);
+  await page.selectOption('#levelSel', '5'); await page.waitForTimeout(800);
   ok(await page.evaluate(() => window.__zl.mode === 'space'), T('Orbit Hop loads'));
   ok(await page.evaluate(() => document.getElementById('aiSel').classList.contains('hidden')), T('AI selector hidden on Orbit Hop'));
   if (mobile) { for (let k = 0; k < 2; k++) await page.locator('#spaceCtl .sm[data-a="-3"]').dispatchEvent('pointerdown'); }

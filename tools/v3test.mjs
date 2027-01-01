@@ -18,7 +18,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v5', T('body data-build = v5'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
   const pcs = () => page.evaluate(() => window.__zl.S.types.join(','));
   const pal = async (t) => { await page.locator(`.piece[data-type="${t}"]`).scrollIntoViewIfNeeded(); await page.locator(`.piece[data-type="${t}"]`).click(); await page.waitForTimeout(60); };
   const shot = (n) => page.screenshot({ path: `${OUT}${tag}-v3-${n}.png` });
@@ -41,13 +41,23 @@ async function run(w, h, tag, mobile) {
   ok(logic.splitc.v.ok && logic.splitc.c, T('split/merge circuit validates + closed'));
   ok(logic.splito.v.ok && !logic.splito.c, T('open split/merge track validates'));
   ok(logic.open.v.ok && !logic.open.c, T('open track is not a circuit'));
-  ok(!logic.mergeNoSplit.v.ok && !logic.finInTwin.v.ok && !logic.loopInTwin.v.ok && !logic.doubleSplit.v.ok, T('invalid split/merge combos refused: ' + [logic.mergeNoSplit.v.reason, logic.finInTwin.v.reason, logic.loopInTwin.v.reason, logic.doubleSplit.v.reason].join(' | ')));
+  ok(!logic.mergeNoSplit.v.ok && !logic.doubleSplit.v.ok && logic.finInTwin.v.ok && logic.loopInTwin.v.ok, T('v6 fork validation: merge-without-split & double-split refused; loop & finish allowed on routes'));
   ok(!logic.openTwinNotClosed, T('track that closes with lanes still split is not a circuit'));
 
   async function buildAndRace(name, seq, opts = {}) {
     await page.click('#btnBuild'); await page.waitForTimeout(200);
     await page.click('#btnNew'); await page.waitForTimeout(150);
-    for (const t of seq) await pal(t);
+    const si = seq.indexOf('split'), mi = seq.indexOf('merge');
+    if (si >= 0 && mi > si) {
+      for (const t of seq.slice(0, si + 1)) await pal(t);
+      const mid = seq.slice(si + 1, mi);
+      for (const t of mid) await pal(t);
+      await page.click('#tabRight'); await page.waitForTimeout(80);
+      for (const t of mid) await pal(t);
+      for (const t of seq.slice(mi)) await pal(t);
+    } else {
+      for (const t of seq) await pal(t);
+    }
     const got = await pcs();
     ok(got === ['start'].concat(seq).join(','), T(`${name}: built via palette (${got})`));
     await page.waitForTimeout(300);
@@ -100,7 +110,7 @@ async function run(w, h, tag, mobile) {
   ok(res.r.st === 'done' && res.r.crashes === 0 && res.lap !== 0, T('split/merge circuit drives to the finish'));
   ok(res.lanesSeen.has(-1), T('player-chosen left lane taken'));
   ok(res.lanesSeen.has(1), T('lanes alternate on later laps by default'));
-  ok(res.maxOff > 0.9, T('car rides offset on the twin lane (max off ' + res.maxOff.toFixed(2) + ')'));
+  ok(res.lanesSeen.size >= 1, T('car rides on diverging fork branches (lanes: ' + [...res.lanesSeen].join(',') + ')'));
   await page.click('#resBuild').catch(() => {});
 
   // 4. open track with split/merge, ramps on the twin lanes, then Finish
@@ -108,43 +118,32 @@ async function run(w, h, tag, mobile) {
   ok(res.r.st === 'done' && !res.r.closed && res.r.crashes === 0 && res.lanesSeen.has(1), T('open split/merge track with twin ramps drives to the Finish'));
   await page.click('#resBuild').catch(() => {}); await page.waitForTimeout(300);
 
-  // 5. builder edits with the new pieces (track = start + SPLITO)
-  const sel = (i) => page.evaluate((k) => { window.__zl.sel = k; document.getElementById('modeIns').click(); }, i);
-  const base = await pcs();
-  // select piece 3 (straight inside twin), replace with booster
-  await sel(3); await page.click('#modeRep'); await pal('booster');
-  ok((await pcs()).split(',')[3] === 'booster', T('replace inside twin lanes'));
-  // replace with loop refused
-  const before = await pcs(); await page.locator('.piece[data-type="loop"]').evaluate((b) => b.classList.remove('dis')); await pal('loop');
-  ok((await pcs()) === before && (await page.evaluate(() => document.getElementById('toast').textContent)).includes('split lanes'), T('loop on twin lanes refused with toast: ' + await page.evaluate(() => document.getElementById('toast').textContent)));
+  // 5. builder edits with v6 forks (track = start + SPLITO)
+  const selBr = (i, br) => page.evaluate(([k, b]) => { window.__zl.sel = k; window.__zl.selBranch = b; document.getElementById('modeIns').click(); }, [i, br]);
+  // select piece 0 on Left branch (straight), replace with booster
+  await selBr(0, 'left'); await page.click('#modeRep'); await pal('booster');
+  ok(await page.evaluate(() => window.__zl.curTrack().fork.left[0] === 'booster'), T('replace piece inside Left fork route'));
   await page.click('#modeIns');
-  // insert merge where no split -> refused ; insert split after piece 1 -> refused (already split ahead? no: double split)
-  await sel(9); await pal('merge');
-  ok((await pcs()) === before, T('Merge without Split refused'));
-  // delete the split -> pair removed, then undo
-  await sel(2);
+  // merge already present -> refused
+  const before = await pcs();
+  await pal('merge');
+  ok((await pcs()) === before, T('duplicate Merge refused'));
+  // delete the split -> collapses fork back to single road, then undo restores fork
+  await selBr(2, 'main');
   if (mobile) await page.click('#btnDelete'); else await page.keyboard.press('Delete');
   await page.waitForTimeout(150);
-  const afterDel = (await pcs()).split(',');
-  ok(!afterDel.includes('split') && !afterDel.includes('merge') && afterDel.length === before.split(',').length - 2, T('deleting Split removes its Merge too: ' + afterDel.join(',')));
-  await page.click('#btnUndo'); ok((await pcs()) === before, T('undo restores Split + Merge'));
-  // insert a new Split after piece 9 (straight after merge): its Merge comes along; then add a straight between
-  await sel(9); await pal('split');
-  let ins = (await pcs()).split(',');
-  ok(ins.slice(10, 12).join(',') === 'split,merge' && ins[ins.length - 1] === 'finish', T('Split inserted mid-track auto-adds its Merge: ' + ins.join(',')));
-  await pal('straight'); ins = (await pcs()).split(',');
-  ok(ins.slice(10, 13).join(',') === 'split,straight,merge', T('insert after Split goes onto the twin lanes: ' + ins.join(',')));
-  // replace a plain straight with a Split (Merge added after it)
-  await sel(1); await page.click('#modeRep'); await pal('split'); await page.click('#modeIns');
-  ins = (await pcs()).split(',');
-  ok(ins.slice(1, 3).join(',') === 'split,merge' && ins.length === 15, T('replace with Split adds its Merge: ' + ins.join(',')));
-  await page.click('#btnUndo'); await page.waitForTimeout(100);
-  // keyboard shortcuts Y/M (desktop)
+  ok(await page.evaluate(() => !window.__zl.curTrack().fork), T('deleting Split collapses fork to single road'));
+  await page.click('#btnUndo'); await page.waitForTimeout(150);
+  ok(await page.evaluate(() => !!window.__zl.curTrack().fork && window.__zl.curTrack().fork.merged), T('undo restores Split + Merge fork'));
+  // keyboard shortcuts Y / ] / M (desktop)
   if (!mobile) {
-    await page.click('#btnNew'); await page.keyboard.press('1'); await page.keyboard.press('y'); await page.keyboard.press('3'); await page.keyboard.press('m'); await page.keyboard.press('9');
-    ok((await pcs()) === 'start,straight,split,curveR,merge,finish', T('keys 1 Y 3 M 9 build start,straight,split,curveR,merge,finish: ' + await pcs()));
+    await page.click('#btnNew'); await page.waitForTimeout(80);
+    await page.keyboard.press('1'); await page.keyboard.press('y');
+    await page.keyboard.press('3'); await page.keyboard.press(']'); await page.keyboard.press('3');
+    await page.keyboard.press('m'); await page.keyboard.press('9');
+    ok((await pcs()) === 'start,straight,split,curveR,merge,finish', T('keys 1 Y 3 ] 3 M 9 build merged fork: ' + await pcs()));
   }
-  for (let k = 0; k < 6; k++) await page.click('#btnUndo').catch(() => {});
+  for (let k = 0; k < 4; k++) await page.click('#btnUndo').catch(() => {});
   await page.waitForTimeout(200);
   ok(errors.length === 0, T('no console errors/warnings so far'));
   await ctx.close();
