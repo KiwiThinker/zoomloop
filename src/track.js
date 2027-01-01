@@ -42,9 +42,11 @@ export function normalizeTrack(raw) {
         right: Array.isArray(raw.fork.right) ? raw.fork.right.slice() : [],
         merged: !!raw.fork.merged,
         after: Array.isArray(raw.fork.after) ? raw.fork.after.slice() : [],
+        ...(raw.fork.parallel ? { parallel: true } : {}),
       } : null,
     };
   }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.pieces)) return normalizeTrack(raw.pieces);
   if (!Array.isArray(raw) || raw.length === 0) return { v: 6, main: ['start'], fork: null };
   const si = raw.indexOf('split');
   if (si < 0) return { v: 6, main: raw.slice(), fork: null };
@@ -54,10 +56,11 @@ export function normalizeTrack(raw) {
   if (mi >= 0) {
     const between = raw.slice(si + 1, mi);
     const after = raw.slice(mi); // starts with 'merge'
-    return { v: 6, main, fork: { left: between.slice(), right: between.slice(), merged: true, after } };
+    // Keep the old sideways relationship through curves so migrated circuits still meet the Start.
+    return { v: 6, main, fork: { left: between.slice(), right: between.slice(), merged: true, after, parallel: true } };
   }
   const between = raw.slice(si + 1);
-  return { v: 6, main, fork: { left: between.slice(), right: between.slice(), merged: false, after: [] } };
+  return { v: 6, main, fork: { left: between.slice(), right: between.slice(), merged: false, after: [], parallel: true } };
 }
 
 export function isForkTrack(raw) { return !!(normalizeTrack(raw).fork); }
@@ -67,6 +70,7 @@ export function serializeTrack(track) {
   return { v: 6, main: t.main.slice(), fork: t.fork ? {
     left: t.fork.left.slice(), right: t.fork.right.slice(),
     merged: !!t.fork.merged, after: t.fork.after.slice(),
+    ...(t.fork.parallel ? { parallel: true } : {}),
   } : null };
 }
 
@@ -112,6 +116,10 @@ function exitOf(type) {
 
 export function startState() { return { x: 0, z: CELL / 2, dir: 0, level: 0 }; }
 
+function offsetState(st, o) {
+  const [sx, sz] = DIRS[(st.dir + 1) % 4];
+  return { ...st, x: st.x + sx * o, z: st.z + sz * o };
+}
 function statePos(st) { return new THREE.Vector3(st.x, BASE_Y + st.level * STEP_H, st.z); }
 function stateTan(st) { const [dx, dz] = DIRS[st.dir]; return new THREE.Vector3(dx, 0, dz); }
 
@@ -306,8 +314,17 @@ export function layout(raw) {
   mainPlaced.forEach((p, i) => p.cells.forEach((c) => occ.set(c, 'm:' + i)));
 
   const exits = splitExits(splitState);
-  const leftLay = layoutSeq(t.fork.left, exits.left, 'left');
-  const rightLay = layoutSeq(t.fork.right, exits.right, 'right');
+  const branchLayout = (name) => {
+    if (!t.fork.parallel) return layoutSeq(t.fork[name], exits[name], name);
+    const offset = name === 'left' ? -LANE : LANE;
+    const lay = layoutSeq(t.fork[name], exits.mid, name);
+    return {
+      placed: lay.placed.map((p) => ({ ...p, state: offsetState(p.state, offset), par: { center: p.state, offset } })),
+      end: offsetState(lay.end, offset),
+    };
+  };
+  const leftLay = branchLayout('left');
+  const rightLay = branchLayout('right');
   const leftHasFinish = t.fork.left.length > 0 && t.fork.left[t.fork.left.length - 1] === 'finish';
   const rightHasFinish = t.fork.right.length > 0 && t.fork.right[t.fork.right.length - 1] === 'finish';
 
@@ -437,7 +454,8 @@ export function validate(raw) {
   const fpL = pieceFootprints(lay.fork.leftPlaced);
   const fpR = pieceFootprints(lay.fork.rightPlaced);
   const MIN_SEP = TRACK_W * 0.92; // ~2.8 units center-to-center; parallel branches at ±2.05 are 4.10 apart
-  for (const a of fpL) for (const b of fpR) {
+  const legacyIdentical = t.fork.parallel && JSON.stringify(t.fork.left) === JSON.stringify(t.fork.right);
+  for (const a of legacyIdentical ? [] : fpL) for (const b of fpR) {
     if (a.lv !== b.lv) continue;
     const d = Math.hypot(a.cx - b.cx, a.cz - b.cz);
     if (d < MIN_SEP) return { ok: false, reason: 'Left and Right routes would overlap', branch: 'right', at: b.index };
@@ -573,13 +591,24 @@ function appendPlacedToRaw(raw, placed, pieceIdxOffset = 0) {
     for (let k = 0; k <= N; k++) {
       if (k === 0 && raw.length > 0) continue;
       const t = k / N, l = local(pc.type, t);
+      let state = pc.state;
+      if (pc.par) {
+        state = pc.par.center;
+        let nf = 0, ns = 1;
+        if (pc.type === 'curveR' || pc.type === 'curveL') {
+          const a = t * Math.PI / 2, sg = pc.type === 'curveR' ? 1 : -1;
+          nf = -sg * Math.sin(a); ns = Math.cos(a);
+        }
+        l.f += nf * pc.par.offset; l.s += ns * pc.par.offset;
+        if (l.center) { l.center.f += nf * pc.par.offset; l.center.s += ns * pc.par.offset; }
+      }
       raw.push({
-        p: toWorld(pc.state, l),
+        p: toWorld(state, l),
         piece: pi,
         pieceType: pc.type,
         gap: !!l.gap,
         lane: 0,
-        center: l.center ? toWorld(pc.state, l.center) : null,
+        center: l.center ? toWorld(state, l.center) : null,
       });
     }
   });

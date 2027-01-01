@@ -106,7 +106,9 @@ async function run(w, h, tag, mobile) {
   await page.click('#resBuild').catch(() => {});
 
   // 3. split/merge circuit: chose left lane; lanes alternate by default afterwards
-  res = await buildAndRace('splitCircuit', SPLITC, { buildShot: 'splitmerge-build', lane: -1, raceShotWhen: (s) => s.lock, raceShot: 'splitmerge-race' });
+  // Independent v6 routes diverge before this straight fork; the curved legacy circuit is checked in the logic tests.
+  const SPLITC_UI = ['split', 'straight', 'merge', 'curveR', 'curveR', 'straight', 'straight', 'straight', 'straight', 'curveR', 'curveR'];
+  res = await buildAndRace('splitCircuit', SPLITC_UI, { buildShot: 'splitmerge-build', lane: -1, raceShotWhen: (s) => s.lock, raceShot: 'splitmerge-race' });
   ok(res.r.st === 'done' && res.r.crashes === 0 && res.lap !== 0, T('split/merge circuit drives to the finish'));
   ok(res.lanesSeen.has(-1), T('player-chosen left lane taken'));
   ok(res.lanesSeen.has(1), T('lanes alternate on later laps by default'));
