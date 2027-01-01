@@ -13,7 +13,7 @@
 } }
 </script>
 </head>
-<body data-build="v5">
+<body data-build="v6">
 <canvas id="game"></canvas>
 
 <header id="hud">
@@ -42,6 +42,7 @@
 <div id="standings" class="hidden" aria-label="Standings"></div>
 <div id="speedo"><span id="spd">0</span><small>km/h</small></div>
 <div id="slipTag" class="hidden">SLIPSTREAM</div>
+<div id="splitArrow" class="hidden"></div>
 <div id="toast"></div>
 <div id="msg"></div>
 
@@ -54,6 +55,15 @@
       <button id="modeRep" class="segb" title="Palette replaces the selected piece (Q)">Replace</button>
     </span>
     <button id="btnDelete" class="tool del" disabled>🗑 Delete <kbd>Del</kbd></button>
+  </div>
+  <div id="forkBar" class="row forkrow hidden">
+    <span class="seg" role="group" aria-label="Active fork route">
+      <button id="tabLeft" class="segb left on" title="Build on the Left route ([)">◀ Left route</button>
+      <button id="tabRight" class="segb right" title="Build on the Right route (])">Right route ▶</button>
+      <button id="tabAfter" class="segb after hidden" title="Build after the Merge">After Merge</button>
+    </span>
+    <span id="gapInfo" class="gapinfo"></span>
+    <button id="btnAutoJoin" class="tool join hidden" title="Auto-join both routes into a Merge (M)">⋏ Auto-Join Merge</button>
   </div>
   <div class="row" id="palette"></div>
   <div class="row tools">

@@ -155,3 +155,20 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
 @media (max-width: 700px) {
   body[data-mode="build"] #msg { top: 348px; max-width: calc(100vw - 24px); font-size: 12px; padding: 5px 10px; pointer-events: none; }
 }
+
+/* v6: fork route tabs, gap indicator, auto-join button, split arrow hint */
+.forkrow { gap: 8px !important; align-items: center; justify-content: center; flex-wrap: wrap; padding-bottom: 6px; border-bottom: 2px solid rgba(0,0,0,.06); }
+.segb.left.on { background: #0ea5e9; color: #fff; }
+.segb.right.on { background: #f97316; color: #fff; }
+.segb.after.on { background: #9b4dff; color: #fff; }
+.gapinfo { font-size: 13px; font-weight: 800; color: #334; background: #f0f4ff; padding: 5px 10px; border-radius: 999px; }
+.gapinfo.bad { background: #ffe4ea; color: #b91c1c; }
+.tool.join { background: #9b4dff; color: #fff; box-shadow: 0 3px 0 #6d28d9; }
+.tool.join:disabled { opacity: .45; }
+#splitArrow { position: fixed; left: 50%; top: 112px; transform: translateX(-50%); background: rgba(42,157,244,.94); color: #fff; font-weight: 900; font-size: 15px; padding: 6px 16px; border-radius: 999px; z-index: 5; pointer-events: none; box-shadow: 0 3px 0 rgba(0,0,0,.22); letter-spacing: .5px; }
+#splitArrow.right { background: rgba(249,115,22,.94); }
+@media (max-width: 700px) {
+  .forkrow { gap: 5px !important; }
+  .gapinfo { font-size: 11px; padding: 4px 8px; }
+  #splitArrow { top: 184px; font-size: 13px; padding: 5px 12px; }
+}

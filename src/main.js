@@ -1,10 +1,16 @@
-// ZoomLoop – boot, game modes (build / race / space), input, HUD.
+// ZoomLoop v6 – boot, game modes (build / race / space), diverging forks, chase/loop camera, input, HUD.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PIECES, PALETTE, validate, buildPath, layout, partnerOf, LANE, BASE_Y, STEP_H } from './track.js';
+import {
+  PIECES, PALETTE, validate, buildPath, layout, partnerOf, LANE, BASE_Y, STEP_H,
+  normalizeTrack, serializeTrack, gapInfo, segPath, trackProgress,
+} from './track.js';
 import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad, updateSlipstream } from './physics.js';
 import { AI_ROSTER, aiDrive } from './ai.js';
-import { makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildCar, decorateCar, buildMarker } from './render.js';
+import {
+  makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildBranchHighlight,
+  buildCar, decorateCar, buildMarker,
+} from './render.js';
 import { SpaceLevel } from './space.js';
 import { LEVELS } from './levels.js';
 import { sfx, unlockAudio } from './audio.js';
@@ -19,15 +25,13 @@ const store = {
 const canvas = $('game');
 const renderer = makeRenderer(canvas);
 const world = makeWorld(renderer);
-const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 500);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 3000);
 camera.position.set(14, 18, 22);
 const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true; controls.dampingFactor = 0.12; controls.maxPolarAngle = Math.PI * 0.47; controls.minDistance = 6; controls.maxDistance = 120;
-// v5 build view: zoom far out, smooth wheel / pinch zoom, right-drag pans (Shift+left-drag pans too)
-controls.maxDistance = 700; controls.zoomSpeed = 0.9; controls.screenSpacePanning = true;
+controls.enableDamping = true; controls.dampingFactor = 0.12; controls.maxPolarAngle = Math.PI * 0.47;
+controls.minDistance = 6; controls.maxDistance = 700; controls.zoomSpeed = 0.9; controls.screenSpacePanning = true;
 controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
 controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
-camera.far = 3000; camera.updateProjectionMatrix();
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 window.addEventListener('keydown', (e) => { if (e.key === 'Shift' && G.mode === 'build') if (!V.top) controls.mouseButtons.LEFT = THREE.MOUSE.PAN; });
 window.addEventListener('keyup', (e) => { if (e.key === 'Shift') controls.mouseButtons.LEFT = V.top ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE; });
@@ -35,22 +39,57 @@ window.addEventListener('blur', () => { controls.mouseButtons.LEFT = V.top ? THR
 controls.enabled = false;
 const space = new SpaceLevel(renderer);
 
+// Load custom track and migrate any legacy v2-v5 flat array into v6 format
 const custom = LEVELS.find((l) => l.id === 'custom');
-custom.pieces = store.get('custom', ['start']);
+custom.pieces = normalizeTrack(store.get('custom', ['start']));
 
 const G = {
   levelIdx: 0, mode: 'race', score: store.get('score', 0), best: store.get('best', {}),
-  S: null, trackMesh: null, ghost: null, ghostType: 'straight', sel: null, hl: null, hist: [], editMode: 'insert',
+  S: null, trackMesh: null, ghost: null, ghostType: 'straight',
+  sel: null, selBranch: 'main', activeRoute: 'left', hl: null, branchHl: null,
+  hist: [], editMode: 'insert',
   car: makeCar(), carMesh: decorateCar(buildCar(0xe8202a), 1),
   race: { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0 },
-  input: { gas: 0, brake: 0, steer: 0 }, acc: 0, camHead: new THREE.Vector3(0, 0, -1),
-  aiCount: Math.min(7, Math.max(1, store.get('ai', 3) | 0)), rivals: [], // rivals: AI {car, mesh, marker}
+  input: { gas: 0, brake: 0, steer: 0 }, acc: 0,
+  camHead: new THREE.Vector3(0, 0, -1), camLatOff: 0.85, loopCamBlend: 0, activeLoopInfo: null,
+  aiCount: Math.min(7, Math.max(1, store.get('ai', 3) | 0)), rivals: [],
 };
 G.car.idx = 0; G.car.name = 'You'; G.car.num = 1; G.car.color = 0xe8202a;
 G.cars = [G.car]; G.carMeshes = [G.carMesh]; G.markers = [buildMarker(0xe8202a, 1, true)];
 world.scene.add(G.carMesh); world.scene.add(G.markers[0]);
-window.__zlSpace = space; window.__zl = G; // handy for debugging / automated tests
-G.plan = (t) => planEdit(t); G.screenOf = (i) => { const q = G.S.pos[G.S.pieceStart[i] + 6].clone(); const v = q.project(camera); const r = canvas.getBoundingClientRect(); return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height }; };
+window.__zlSpace = space; window.__zl = G;
+
+function pieceCenterPos(S, branch, idx) {
+  if (!S) return new THREE.Vector3();
+  if (!S.isFork) {
+    const a = S.pieceStart[idx];
+    if (a === undefined) return new THREE.Vector3();
+    const b = idx + 1 < S.types.length && S.pieceStart[idx + 1] !== undefined ? S.pieceStart[idx + 1] : S.n - 1;
+    return S.pos[Math.floor((a + b) / 2)].clone();
+  }
+  let seg = S.trunk, pi = idx;
+  if (branch === 'main' && idx === S.track.main.length - 1) { seg = S.branches.left; pi = 0; }
+  else if (branch === 'left') { seg = S.branches.left; pi = idx + 1; }
+  else if (branch === 'right') { seg = S.branches.right; pi = idx + 1; }
+  else if (branch === 'after') {
+    if (idx === 0 && S.track.fork.after[0] === 'merge') { seg = S.branches.left; pi = seg.types.length - 1; }
+    else if (S.after) { seg = S.after; pi = S.track.fork.after[0] === 'merge' ? idx - 1 : idx; }
+  }
+  const a = seg.pieceStart[pi];
+  if (a === undefined) return seg.pos[seg.n - 1].clone();
+  const b = pi + 1 < seg.types.length && seg.pieceStart[pi + 1] !== undefined ? seg.pieceStart[pi + 1] : seg.n - 1;
+  return seg.pos[Math.floor((a + b) / 2)].clone();
+}
+
+G.plan = (t) => planEdit(t);
+G.curTrack = () => curTrack();
+G.setActiveRoute = (r) => setActiveRoute(r);
+G.autoJoin = () => autoJoinMerge();
+G.screenOf = (i, branch = 'main') => {
+  const q = G.S.isFork ? pieceCenterPos(G.S, branch, i) : G.S.pos[Math.min(G.S.n - 1, (G.S.pieceStart[i] || 0) + 6)].clone();
+  const v = q.project(camera); const r = canvas.getBoundingClientRect();
+  return { x: r.left + (v.x + 1) / 2 * r.width, y: r.top + (1 - v.y) / 2 * r.height };
+};
 
 // ---------- HUD ----------
 LEVELS.forEach((l, i) => {
@@ -60,7 +99,11 @@ LEVELS.forEach((l, i) => {
 $('levelSel').addEventListener('change', (e) => { loadLevel(+e.target.value, G.mode === 'build' ? 'build' : undefined); e.target.blur(); });
 
 function level() { return LEVELS[G.levelIdx]; }
-function bestKey() { const L = level(); return L.id === 'custom' ? 'custom:' + L.pieces.join(',') : L.id; }
+function curTrack() { return normalizeTrack(level().pieces); }
+function bestKey() {
+  const L = level();
+  return L.id === 'custom' ? 'custom:' + JSON.stringify(serializeTrack(L.pieces)) : L.id;
+}
 function fmt(t) { return t == null ? '–' : t.toFixed(2) + 's'; }
 let toastTimer = 0;
 function toast(txt, err) { const el = $('toast'); el.textContent = txt; el.classList.toggle('err', !!err); el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), err ? 1800 : 900); }
@@ -74,8 +117,8 @@ function hud() {
   $('btnRace').classList.toggle('on', G.mode === 'race' || G.mode === 'space');
 }
 const KEYS = {
-  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split lane)<br><b>R</b> restart &nbsp; <b>B</b> build',
-  build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split <b>M</b> merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test<br><b>Drag</b> rotate &nbsp; <b>Right-drag / Shift+drag</b> pan &nbsp; <b>Wheel</b> zoom<br><b>W A S D</b> pan &nbsp; <b>+ −</b> zoom &nbsp; <b>F</b> fit &nbsp; <b>T</b> top view &nbsp; <b>G</b> go to selected',
+  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split route)<br><b>R</b> restart &nbsp; <b>B</b> build',
+  build: '<b>Tap a piece</b> to select &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split &nbsp; <b>[ ]</b> left/right route &nbsp; <b>M</b> auto-join merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace &nbsp; <b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test<br><b>Drag</b> rotate &nbsp; <b>Right-drag / Shift+drag</b> pan &nbsp; <b>Wheel</b> zoom &nbsp; <b>W A S D</b> pan &nbsp; <b>F</b> fit &nbsp; <b>T</b> top view &nbsp; <b>G</b> go to selected',
   space: '<b>← →</b> launch angle &nbsp; <b>↑ ↓</b> power<br><b>Space</b> launch / boost &nbsp; <b>R</b> retry',
 };
 function showPanels() {
@@ -84,12 +127,13 @@ function showPanels() {
   $('raceCtl').classList.toggle('hidden', G.mode !== 'race');
   $('spaceCtl').classList.toggle('hidden', G.mode !== 'space');
   $('speedo').classList.toggle('hidden', G.mode !== 'race');
-  $('laneCtl').classList.remove('hidden'); // v4: Left/Right steer everywhere
+  $('laneCtl').classList.remove('hidden');
   $('aiSel').classList.toggle('hidden', G.mode === 'space');
   $('standings').classList.toggle('hidden', G.mode !== 'race');
   $('viewCtl').classList.toggle('hidden', G.mode !== 'build');
   $('minimap').classList.toggle('hidden', G.mode !== 'build');
   $('slipTag').classList.add('hidden');
+  $('splitArrow').classList.add('hidden');
   document.querySelector('.stat.pos').classList.toggle('hidden', G.mode !== 'race');
   $('keys').innerHTML = KEYS[G.mode];
   hud();
@@ -98,14 +142,17 @@ function showPanels() {
 // ---------- track handling ----------
 function rebuildTrack() {
   if (G.trackMesh) { world.scene.remove(G.trackMesh); G.trackMesh.traverse((o) => o.geometry && o.geometry.dispose()); }
-  G.S = buildPath(level().pieces);
+  G.S = buildPath(curTrack());
   G.trackMesh = buildTrackMesh(G.S);
   world.scene.add(G.trackMesh);
-  updateSelection(); updateGhost();
+  updateSelection(); updateBranchHighlight(); updateGhost();
 }
 function trackBounds() {
-  const b = new THREE.Box3(); G.S.pos.forEach((p) => b.expandByPoint(p));
-  const { end } = layout(level().pieces); b.expandByPoint(new THREE.Vector3(end.x, 0, end.z));
+  const b = new THREE.Box3();
+  const segs = G.S.allSegments || [G.S];
+  for (const seg of segs) seg.pos.forEach((p) => b.expandByPoint(p));
+  const lay = layout(curTrack());
+  b.expandByPoint(new THREE.Vector3(lay.end.x, 0, lay.end.z));
   return b;
 }
 function frameBuildCamera() {
@@ -124,12 +171,10 @@ function frameBuildCamera() {
 const V = { top: false, savedDir: null, goal: null, goalDist: null, keys: new Set() };
 G.view = V; G.controls = controls; G.camera = camera;
 function updateFog() {
-  // big / zoomed-out tracks should stay visible: push the fog back with the camera distance in build mode
   const d = G.mode === 'build' ? camera.position.distanceTo(controls.target) : 0;
   world.scene.fog.near = Math.max(60, d * 1.6); world.scene.fog.far = Math.max(160, d * 4 + 120);
 }
 function panBy(dx, dy) {
-  // dx: screen right, dy: screen up, in world units; moves camera and target together
   V.goal = null;
   camera.updateMatrixWorld();
   const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
@@ -144,9 +189,7 @@ function zoomBy(f) {
   const d = Math.min(controls.maxDistance, Math.max(controls.minDistance, off.length() * f));
   camera.position.copy(controls.target).add(off.setLength(d));
 }
-function moveViewTo(p, dist) {
-  V.goal = p.clone(); V.goalDist = dist || null;
-}
+function moveViewTo(p, dist) { V.goal = p.clone(); V.goalDist = dist || null; }
 function fitTrack() { frameBuildCamera(); drawMinimap(); }
 function toggleTopView(on = !V.top) {
   const t = controls.target.clone(), d = camera.position.distanceTo(t);
@@ -158,29 +201,32 @@ function toggleTopView(on = !V.top) {
     camera.position.copy(t).addScaledVector(dir, d);
   }
   V.top = on;
-  // top view stays straight down; in top view a plain drag / one finger pans instead of rotating
   controls.enableRotate = !on;
   controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
   controls.touches.ONE = on ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
   camera.lookAt(t);
   $('btnTop').classList.toggle('on', on); $('btnTop').setAttribute('aria-pressed', String(on));
 }
-function selectedPoint() {
-  if (selValid() && G.S.pieceStart[G.sel] !== undefined) {
-    const a = G.S.pieceStart[G.sel];
-    const b = G.sel + 1 < curPieces().length && G.S.pieceStart[G.sel + 1] !== undefined ? G.S.pieceStart[G.sel + 1] : G.S.n - 1;
-    return G.S.pos[Math.floor((a + b) / 2)].clone();
+function activeEndPoint() {
+  const lay = layout(curTrack());
+  let st = lay.end;
+  if (lay.fork) {
+    if (G.activeRoute === 'left') st = lay.fork.leftEnd;
+    else if (G.activeRoute === 'right') st = lay.fork.rightEnd;
+    else if (G.activeRoute === 'after' && lay.fork.merged) st = lay.fork.afterEnd;
   }
-  const { end } = layout(curPieces()); return new THREE.Vector3(end.x, BASE_Y + end.level * STEP_H, end.z);
+  return new THREE.Vector3(st.x, BASE_Y + st.level * STEP_H, st.z);
+}
+function selectedPoint() {
+  if (selValid()) return pieceCenterPos(G.S, G.selBranch, G.sel);
+  return activeEndPoint();
 }
 function goToSelected() {
   const p = selectedPoint();
   const d = camera.position.distanceTo(controls.target);
-  moveViewTo(p, d > 60 ? 36 : null); // from far out, come in closer so the piece is easy to see
+  moveViewTo(p, d > 60 ? 36 : null);
 }
-function endPoint() { const { end } = layout(curPieces()); return new THREE.Vector3(end.x, BASE_Y + end.level * STEP_H, end.z); }
-// smooth camera motion toward V.goal, and keyboard panning
-const _panR = new THREE.Vector3();
+function endPoint() { return activeEndPoint(); }
 function updateBuildView(dt) {
   const k = keys;
   let dx = 0, dy = 0;
@@ -209,7 +255,7 @@ function updateBuildView(dt) {
   updateFog();
 }
 
-// ---------- v5 minimap ----------
+// ---------- v5/v6 minimap (draws all fork segments!) ----------
 const mm = $('minimap'), mmc = mm.getContext('2d');
 function mmTransform() {
   const b = trackBounds(), w = mm.width, h = mm.height, pad = 14;
@@ -223,42 +269,49 @@ function drawMinimap() {
   const T = mmTransform(), S = G.S, w = mm.width, h = mm.height;
   mmc.clearRect(0, 0, w, h);
   mmc.fillStyle = 'rgba(27,27,47,.72)'; mmc.fillRect(0, 0, w, h);
-  const line = (off, color, width) => {
+  const drawSeg = (seg, color, width) => {
     mmc.strokeStyle = color; mmc.lineWidth = width; mmc.lineCap = 'round'; mmc.lineJoin = 'round';
     mmc.beginPath();
-    for (let i = 0; i < S.n; i += 3) {
-      const o = off ? off(i) : 0;
-      const [x, y] = T.toPx(S.pos[i].x + S.side[i].x * o, S.pos[i].z + S.side[i].z * o);
+    for (let i = 0; i < seg.n; i += 3) {
+      const [x, y] = T.toPx(seg.pos[i].x, seg.pos[i].z);
       if (i === 0) mmc.moveTo(x, y); else mmc.lineTo(x, y);
     }
     mmc.stroke();
   };
-  if (S.hasSplit) { for (const sg of [-1, 1]) line((i) => sg * LANE * S.lane[i], '#ff9a3c', 3); }
-  else line(null, '#ff9a3c', 4);
-  // start + end markers
-  const [sx, sy] = T.toPx(S.pos[0].x, S.pos[0].z); mmc.fillStyle = '#33d17a'; mmc.beginPath(); mmc.arc(sx, sy, 4, 0, 7); mmc.fill();
+  if (S.isFork) {
+    drawSeg(S.trunk, '#ff9a3c', 4);
+    drawSeg(S.branches.left, G.activeRoute === 'left' ? '#38bdf8' : '#7dd3fc', G.activeRoute === 'left' ? 4.5 : 3);
+    drawSeg(S.branches.right, G.activeRoute === 'right' ? '#fb923c' : '#fdba74', G.activeRoute === 'right' ? 4.5 : 3);
+    if (S.after) drawSeg(S.after, G.activeRoute === 'after' ? '#c084fc' : '#ff9a3c', 4);
+  } else {
+    drawSeg(S, '#ff9a3c', 4);
+  }
+  const startPos = S.isFork ? S.trunk.pos[0] : S.pos[0];
+  const [sx, sy] = T.toPx(startPos.x, startPos.z); mmc.fillStyle = '#33d17a'; mmc.beginPath(); mmc.arc(sx, sy, 4, 0, 7); mmc.fill();
   const ep = endPoint(); const [ex, ey] = T.toPx(ep.x, ep.z); mmc.fillStyle = '#fff'; mmc.fillRect(ex - 3, ey - 3, 6, 6);
-  // selected piece
-  if (selValid() && S.pieceStart[G.sel] !== undefined) {
+  if (selValid()) {
     const p = selectedPoint(); const [x, y] = T.toPx(p.x, p.z);
     mmc.strokeStyle = '#00e5ff'; mmc.lineWidth = 3; mmc.beginPath(); mmc.arc(x, y, 7, 0, 7); mmc.stroke();
   }
-  // where the camera is looking: target dot + view direction wedge
   const t = controls.target; const [tx, ty] = T.toPx(t.x, t.z);
   const dir = t.clone().sub(camera.position); const dl = Math.hypot(dir.x, dir.z) || 1;
-  const ang = Math.atan2(dir.x / dl, -dir.z / dl); // screen angle: +z is down on the map
+  const ang = Math.atan2(dir.x / dl, -dir.z / dl);
   const reach = Math.min(34, Math.max(12, camera.position.distanceTo(t) * T.sc * 0.45));
-  mmc.fillStyle = 'rgba(255,225,77,.28)'; mmc.beginPath(); mmc.moveTo(tx, ty);
-  mmc.arc(tx, ty, reach, ang - Math.PI / 2 - 0.5, ang - Math.PI / 2 + 0.5); mmc.closePath(); mmc.fill();
-  mmc.fillStyle = '#ffe14d'; mmc.beginPath(); mmc.arc(tx, ty, 3.5, 0, 7); mmc.fill();
+  mmc.fillStyle = 'rgba(255,210,63,.28)';
+  mmc.beginPath(); mmc.moveTo(tx, ty); mmc.arc(tx, ty, reach, ang - Math.PI / 2 - 0.5, ang - Math.PI / 2 + 0.5); mmc.closePath(); mmc.fill();
+  mmc.fillStyle = '#ffd23f'; mmc.beginPath(); mmc.arc(tx, ty, 4, 0, 7); mmc.fill();
 }
-function minimapTap(e) {
+function mmJump(e) {
   const r = mm.getBoundingClientRect();
-  const px = (e.clientX - r.left) / r.width * mm.width, py = (e.clientY - r.top) / r.height * mm.height;
-  const [x, z] = mmTransform().toWorld(px, py);
-  moveViewTo(new THREE.Vector3(x, controls.target.y, z));
+  const px = (e.clientX - r.left) * (mm.width / r.width), py = (e.clientY - r.top) * (mm.height / r.height);
+  const [wx, wz] = mmTransform().toWorld(px, py);
+  moveViewTo(new THREE.Vector3(wx, controls.target.y, wz));
 }
-mm.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); minimapTap(e); });
+let mmDrag = false;
+mm.addEventListener('pointerdown', (e) => { e.stopPropagation(); mmDrag = true; mm.setPointerCapture(e.pointerId); mmJump(e); });
+mm.addEventListener('pointermove', (e) => { if (mmDrag) mmJump(e); });
+mm.addEventListener('pointerup', () => (mmDrag = false));
+mm.addEventListener('pointercancel', () => (mmDrag = false));
 $('btnFit').onclick = () => { unlockAudio(); fitTrack(); };
 $('btnTop').onclick = () => { unlockAudio(); toggleTopView(); };
 $('btnGoto').onclick = () => { unlockAudio(); goToSelected(); };
@@ -266,7 +319,6 @@ G.mmTransform = () => { const T = mmTransform(); return { sc: T.sc }; };
 G.mmToPx = (x, z) => mmTransform().toPx(x, z);
 
 // ---------- builder ----------
-// keyboard shortcuts: 1–8 as before, 9 = Finish, Y = Split, M = Merge
 const PIECE_KEY = { straight: '1', curveL: '2', curveR: '3', rampUp: '4', rampDown: '5', booster: '6', loop: '7', jump: '8', finish: '9', split: 'y', merge: 'm' };
 const KEY_PIECE = Object.fromEntries(Object.entries(PIECE_KEY).map(([t, k]) => [k, t]));
 PALETTE.forEach((type) => {
@@ -278,140 +330,365 @@ PALETTE.forEach((type) => {
   b.addEventListener('click', () => addPiece(type));
   $('palette').appendChild(b);
 });
-// ----- selection-based editing: select / insert after / replace / delete, with undo -----
+
 const label = (t) => (PIECES[t] ? PIECES[t].label : t);
-function curPieces() { return level().pieces; }
-function selValid() { return G.sel != null && G.sel >= 0 && G.sel < curPieces().length; }
-// Work out what tapping palette piece `type` would do. Returns {ok, pieces, idx, reason, kind}.
+function branchArray(t, branch) {
+  if (!t.fork) return t.main;
+  if (branch === 'left') return t.fork.left;
+  if (branch === 'right') return t.fork.right;
+  if (branch === 'after') return t.fork.after;
+  return t.main;
+}
+function totalPieceCount(t) {
+  if (!t.fork) return t.main.length - 1;
+  return (t.main.length - 1) + t.fork.left.length + t.fork.right.length + t.fork.after.length;
+}
+function selValid() {
+  const t = curTrack();
+  if (G.sel == null) return false;
+  const br = t.fork ? G.selBranch : 'main';
+  const arr = branchArray(t, br);
+  return G.sel >= 0 && G.sel < arr.length;
+}
+function setActiveRoute(route) {
+  const t = curTrack();
+  if (!t.fork) return;
+  if (route === 'after' && !t.fork.merged) return;
+  G.activeRoute = route;
+  G.sel = null;
+  updateBranchHighlight();
+  afterEdit();
+  keepSelInView();
+}
+
+// Work out what tapping palette piece `type` would do on either a flat or forked track.
 function planEdit(type) {
-  const base = curPieces(), n = base.length, hasFin = base[n - 1] === 'finish';
-  const sel = selValid() ? G.sel : null;
-  let pieces, idx, kind;
+  const t = curTrack();
+
+  // --- Non-forked track ---
+  if (!t.fork) {
+    const base = t.main, n = base.length, hasFin = base[n - 1] === 'finish';
+    const sel = selValid() ? G.sel : null;
+    if (type === 'merge') return { ok: false, reason: 'Merge needs a Split before it', kind: 'noop' };
+
+    if (type === 'split') {
+      // Open a v6 fork!
+      let at = sel == null ? n : sel + 1;
+      if (G.editMode === 'replace' && sel != null && sel > 0) at = sel;
+      if (hasFin && at > n - 1) at = n - 1;
+      const before = base.slice(0, at);
+      const rest = G.editMode === 'replace' && sel != null && sel > 0 ? base.slice(sel + 1) : base.slice(at);
+      const next = {
+        v: 6,
+        main: before.concat('split'),
+        fork: rest.length > 0
+          ? { left: [], right: [], merged: true, after: ['merge', ...rest] }
+          : { left: [], right: [], merged: false, after: [] },
+      };
+      const v = validate(next);
+      return {
+        ...v, track: next, pieces: next.main, idx: next.main.length - 1, branch: 'main',
+        nextRoute: 'left', kind: 'insert',
+        note: rest.length > 0 ? 'Fork opened (Left & Right routes + Merge)' : 'Fork opened — build Left & Right routes!',
+        reason: v.ok ? '' : v.reason,
+      };
+    }
+
+    let pieces, idx, kind;
+    if (type === 'finish') {
+      if (hasFin) return { ok: false, reason: 'Finish is already at the end', kind: 'noop' };
+      pieces = base.concat('finish'); idx = n; kind = 'insert';
+    } else if (G.editMode === 'replace' && sel != null) {
+      if (sel === 0) return { ok: false, reason: "Start can't be replaced", kind: 'noop' };
+      if (base[sel] === type) return { ok: false, reason: `Already a ${label(type)}`, kind: 'noop' };
+      pieces = base.slice(); pieces[sel] = type; idx = sel; kind = 'replace';
+    } else {
+      let at = sel == null ? n : sel + 1;
+      if (hasFin && at > n - 1) at = n - 1;
+      pieces = base.slice(0, at).concat(type, base.slice(at)); idx = at; kind = 'insert';
+    }
+    const next = { v: 6, main: pieces, fork: null };
+    const v = validate(next);
+    return { ...v, track: next, pieces, idx, branch: 'main', kind, note: '', reason: v.ok ? '' : v.reason };
+  }
+
+  // --- Forked track ---
+  if (type === 'split') return { ok: false, reason: 'Already split: only one fork per track', kind: 'noop' };
+
+  if (type === 'merge') {
+    if (t.fork.merged) return { ok: false, reason: 'Routes are already merged', kind: 'noop' };
+    const next = serializeTrack(t);
+    next.fork.merged = true;
+    next.fork.after = ['merge'];
+    const v = validate(next);
+    return {
+      ...v, track: next, idx: 0, branch: 'after', nextRoute: 'after', kind: 'insert',
+      note: 'Auto-joined routes with Merge!',
+      reason: v.ok ? '' : v.reason,
+    };
+  }
+
+  // Determine which branch we are editing
+  let targetBranch = selValid() ? G.selBranch : G.activeRoute;
+  let sel = selValid() ? G.sel : null;
+  // Inserting after 'split' at the end of main puts the piece at the start of the active route
+  if (targetBranch === 'main' && sel === t.main.length - 1 && G.editMode === 'insert') {
+    targetBranch = (G.activeRoute === 'left' || G.activeRoute === 'right') ? G.activeRoute : 'left';
+    sel = -1; // insert at index 0 of branch
+  }
+  if (targetBranch === 'after' && !t.fork.merged) targetBranch = 'left';
+
+  const next = serializeTrack(t);
+  const arr = branchArray(next, targetBranch);
+  const n = arr.length;
+  const hasFin = n > 0 && arr[n - 1] === 'finish';
+  let idx, kind;
+
   if (type === 'finish') {
-    if (hasFin) return { ok: false, reason: 'Finish is already at the end', kind: 'noop' };
-    pieces = base.concat('finish'); idx = n; kind = 'insert';
-  } else if (G.editMode === 'replace' && sel != null) {
-    if (sel === 0) return { ok: false, reason: "Start can't be replaced", kind: 'noop' };
-    if (base[sel] === type) return { ok: false, reason: `Already a ${label(type)}`, kind: 'noop' };
-    pieces = base.slice(); pieces[sel] = type; idx = sel; kind = 'replace';
+    if (targetBranch === 'main') return { ok: false, reason: 'Add Finish to a route or after Merge', kind: 'noop' };
+    if ((targetBranch === 'left' || targetBranch === 'right') && next.fork.merged) {
+      return { ok: false, reason: 'Finish goes After Merge (or delete Merge first)', kind: 'noop' };
+    }
+    if (hasFin) return { ok: false, reason: `Finish is already on ${targetBranch} route`, kind: 'noop' };
+    arr.push('finish'); idx = arr.length - 1; kind = 'insert';
+  } else if (G.editMode === 'replace' && sel != null && sel >= 0) {
+    if (targetBranch === 'main' && (sel === 0 || sel === n - 1)) return { ok: false, reason: `${arr[sel] === 'start' ? 'Start' : 'Split'} can't be replaced`, kind: 'noop' };
+    if (targetBranch === 'after' && sel === 0 && arr[0] === 'merge') return { ok: false, reason: "Merge can't be replaced", kind: 'noop' };
+    if (arr[sel] === type) return { ok: false, reason: `Already a ${label(type)}`, kind: 'noop' };
+    arr[sel] = type; idx = sel; kind = 'replace';
   } else {
-    // insert after selection (or at the end); never after Finish -> goes just before it
     let at = sel == null ? n : sel + 1;
+    if (targetBranch === 'main' && at > n - 1) at = n - 1; // keep 'split' last in main
     if (hasFin && at > n - 1) at = n - 1;
-    pieces = base.slice(0, at).concat(type, base.slice(at)); idx = at; kind = 'insert';
+    if (targetBranch === 'after' && arr[0] === 'merge' && at < 1) at = 1;
+    arr.splice(at, 0, type); idx = at; kind = 'insert';
   }
-  let v = validate(pieces), note = '';
-  // a Split dropped into the middle of a track brings its Merge along, so the rest stays single-lane
-  if (!v.ok && type === 'split') {
-    const withMerge = pieces.slice(0, idx + 1).concat('merge', pieces.slice(idx + 1));
-    const v2 = validate(withMerge);
-    if (v2.ok) { pieces = withMerge; v = v2; note = 'Split + Merge added'; }
-  }
-  return { ...v, pieces, idx, kind, note, reason: v.ok ? '' : v.reason };
+
+  const v = validate(next);
+  return { ...v, track: next, idx, branch: targetBranch, kind, note: '', reason: v.ok ? '' : v.reason };
 }
+
 function planDelete() {
-  const base = curPieces();
+  const t = curTrack();
   if (!selValid()) return { ok: false, reason: 'Tap a piece to select it first' };
-  if (G.sel === 0) return { ok: false, reason: "Start can't be deleted" };
-  const pieces = base.slice();
-  // a Split and its Merge are deleted together (the lanes in between become a single track)
-  const mate = partnerOf(base, G.sel);
-  const gone = mate >= 0 ? [G.sel, mate].sort((a, b) => b - a) : [G.sel];
-  gone.forEach((k) => pieces.splice(k, 1));
-  const v = validate(pieces);
-  const first = Math.min(...gone);
-  return { ...v, pieces, pair: mate >= 0, idx: Math.min(Math.max(0, first - (mate >= 0 ? 1 : 0)), pieces.length - 1),
-    reason: v.ok ? '' : (v.reason.includes('overlap') ? 'Deleting it would make the track overlap' : v.reason) };
+  const br = t.fork ? G.selBranch : 'main';
+  if (br === 'main' && G.sel === 0) return { ok: false, reason: "Start can't be deleted" };
+
+  if (!t.fork) {
+    const pieces = t.main.slice();
+    pieces.splice(G.sel, 1);
+    const next = { v: 6, main: pieces, fork: null };
+    const v = validate(next);
+    return {
+      ...v, track: next, idx: Math.min(Math.max(0, G.sel - 1), pieces.length - 1), branch: 'main',
+      note: 'Deleted',
+      reason: v.ok ? '' : (v.reason.includes('overlap') ? 'Deleting it would make the track overlap' : v.reason),
+    };
+  }
+
+  const next = serializeTrack(t);
+  // Deleting 'split' collapses the fork back to a single road (keeping main + left + after)
+  if (br === 'main' && G.sel === next.main.length - 1) {
+    const collapsed = next.main.slice(0, -1).concat(next.fork.left, next.fork.merged ? next.fork.after.slice(1) : []);
+    const single = { v: 6, main: collapsed, fork: null };
+    const v = validate(single);
+    return { ...v, track: single, idx: Math.max(0, next.main.length - 2), branch: 'main', note: 'Removed Split (kept Left route)', reason: v.ok ? '' : v.reason };
+  }
+  // Deleting 'merge' un-merges the fork cleanly while keeping both routes
+  if (br === 'after' && G.sel === 0 && next.fork.after[0] === 'merge') {
+    next.fork.merged = false; next.fork.after = [];
+    const v = validate(next);
+    return { ...v, track: next, idx: null, branch: 'left', nextRoute: 'left', note: 'Removed Merge (routes are open)', reason: v.ok ? '' : v.reason };
+  }
+
+  const arr = branchArray(next, br);
+  arr.splice(G.sel, 1);
+  const v = validate(next);
+  const newIdx = arr.length > 0 ? Math.min(Math.max(0, G.sel - 1), arr.length - 1) : null;
+  return {
+    ...v, track: next, idx: newIdx, branch: br, note: 'Deleted',
+    reason: v.ok ? '' : (v.reason.includes('overlap') ? 'Deleting it would make the track overlap' : v.reason),
+  };
 }
+
 function errToast(txt) { toast('⛔ ' + txt, true); msg('⛔ ' + txt); sfx('bad'); }
-// Commit a new piece list. Editing a starter track copies it into "My Track".
-function commit(pieces, sel, note) {
-  G.hist.push({ pieces: curPieces().slice(), sel: G.sel });
+
+function commit(track, sel, selBranch, note, nextRoute) {
+  G.hist.push({ track: serializeTrack(curTrack()), sel: G.sel, selBranch: G.selBranch, activeRoute: G.activeRoute });
   if (G.hist.length > 100) G.hist.shift();
   const wasStarter = level().id !== 'custom';
-  custom.pieces = pieces; G.levelIdx = LEVELS.indexOf(custom); G.sel = sel;
-  store.set('custom', pieces);
+  const norm = serializeTrack(track);
+  custom.pieces = norm; G.levelIdx = LEVELS.indexOf(custom);
+  G.sel = sel; G.selBranch = selBranch || 'main';
+  if (nextRoute) G.activeRoute = nextRoute;
+  store.set('custom', norm);
   if (wasStarter) toast('Saved as My Track');
   else if (note) toast(note);
   sfx('snap'); rebuildTrack(); afterEdit(); keepSelInView();
 }
+
 function addPiece(type) {
   unlockAudio(); G.ghostType = type;
   const pl = planEdit(type);
   if (!pl.ok) { errToast(pl.reason); updateGhost(); return false; }
-  commit(pl.pieces, pl.idx, pl.note || (pl.kind === 'replace' ? 'Replaced' : ''));
+  commit(pl.track, pl.idx, pl.branch, pl.note || (pl.kind === 'replace' ? 'Replaced' : ''), pl.nextRoute);
   return true;
 }
+function autoJoinMerge() { return addPiece('merge'); }
 function deleteSel() {
   unlockAudio(); const pl = planDelete();
   if (!pl.ok) { errToast(pl.reason); return false; }
-  commit(pl.pieces, pl.idx, pl.pair ? 'Deleted Split + Merge' : 'Deleted'); return true;
+  commit(pl.track, pl.idx, pl.branch, pl.note, pl.nextRoute);
+  return true;
 }
 function undo() {
   const h = G.hist.pop();
   if (!h) { toast('Nothing to undo', true); return; }
-  custom.pieces = h.pieces; G.levelIdx = LEVELS.indexOf(custom); G.sel = h.sel;
-  store.set('custom', h.pieces); sfx('snap'); rebuildTrack(); afterEdit(); keepSelInView(); toast('Undone');
+  custom.pieces = h.track; G.levelIdx = LEVELS.indexOf(custom);
+  G.sel = h.sel; G.selBranch = h.selBranch || 'main'; G.activeRoute = h.activeRoute || 'left';
+  store.set('custom', h.track); sfx('snap'); rebuildTrack(); afterEdit(); keepSelInView(); toast('Undone');
 }
 function clearTrack() {
-  if (curPieces().length <= 1) { toast('Track is already empty', true); return; }
-  commit(['start'], null, 'Cleared'); frameBuildCamera();
+  const t = curTrack();
+  if (!t.fork && t.main.length <= 1) { toast('Track is already empty', true); return; }
+  commit({ v: 6, main: ['start'], fork: null }, null, 'main', 'Cleared'); frameBuildCamera();
 }
 function newBlank() {
   unlockAudio();
-  if (level().id === 'custom' && curPieces().length <= 1) { toast('Already a blank track', true); return; }
-  commit(['start'], null, 'New blank track'); frameBuildCamera();
+  const t = curTrack();
+  if (level().id === 'custom' && !t.fork && t.main.length <= 1) { toast('Already a blank track', true); return; }
+  commit({ v: 6, main: ['start'], fork: null }, null, 'main', 'New blank track'); frameBuildCamera();
 }
-function selectPiece(i) {
-  G.sel = i == null ? null : i; updateSelection(); afterEdit();
+function selectPiece(i, branch = null) {
+  const t = curTrack();
+  G.sel = i == null ? null : i;
+  if (branch) {
+    G.selBranch = branch;
+    if (t.fork && (branch === 'left' || branch === 'right' || branch === 'after')) G.activeRoute = branch;
+  } else if (!t.fork) {
+    G.selBranch = 'main';
+  }
+  updateSelection(); updateBranchHighlight(); afterEdit();
 }
+
 function keepSelInView() {
-  // v5: glide the view to the edited piece / end of the track instead of jumping to a full reframe
-  const atEnd = !selValid() || G.sel >= curPieces().length - 1 || (curPieces()[curPieces().length - 1] === 'finish' && G.sel >= curPieces().length - 2);
-  const q = atEnd ? endPoint() : selectedPoint();
+  const q = selValid() ? selectedPoint() : endPoint();
   const p = q.clone().project(camera);
   const lowEdge = camera.aspect < 0.8 ? -0.2 : -0.35;
-  const margin = atEnd ? 0.6 : 0.8; // follow the end a bit earlier so it never drifts off screen
+  const margin = 0.65;
   if (Math.abs(p.x) > margin || p.y > margin || p.y < lowEdge || p.z > 1) moveViewTo(q);
 }
+
+function isTrackComplete(t, lay) {
+  if (lay.closed) return true;
+  if (!t.fork) return t.main[t.main.length - 1] === 'finish';
+  if (t.fork.merged) return t.fork.after.length > 0 && t.fork.after[t.fork.after.length - 1] === 'finish';
+  return lay.bothFinish;
+}
+
 function afterEdit() {
-  const pcs = curPieces(), n = pcs.length, lay = layout(pcs), fin = pcs[n - 1] === 'finish' || lay.closed;
+  const t = curTrack(), lay = layout(t), fin = isTrackComplete(t, lay);
   if (!selValid()) G.sel = null;
   const ins = G.editMode === 'insert';
   $('modeIns').classList.toggle('on', ins); $('modeRep').classList.toggle('on', !ins);
-  $('buildInfo').textContent = `${n - 1} pieces · ${lay.closed ? '🔁 circuit ready' : fin ? '🏁 ready' : lay.twinOpen ? 'needs ⋏ Merge + 🏁 Finish' : 'needs 🏁 Finish (or close the loop)'}`;
-  $('selInfo').innerHTML = selValid()
-    ? `Selected: <b>${pcs[G.sel] === 'start' ? 'Start' : label(pcs[G.sel])}</b> (#${G.sel})`
-    : 'Tap a track piece to select it';
-  $('btnDelete').disabled = !(selValid() && G.sel > 0);
+
+  // Fork bar UI
+  const forkBar = $('forkBar');
+  if (t.fork) {
+    forkBar.classList.remove('hidden');
+    $('tabLeft').classList.toggle('on', G.activeRoute === 'left');
+    $('tabRight').classList.toggle('on', G.activeRoute === 'right');
+    $('tabAfter').classList.toggle('hidden', !t.fork.merged);
+    $('tabAfter').classList.toggle('on', G.activeRoute === 'after');
+    const gi = gapInfo(t);
+    const gapEl = $('gapInfo'), joinBtn = $('btnAutoJoin');
+    if (t.fork.merged) {
+      gapEl.textContent = 'Merged ⋏ (spline bridge active)';
+      gapEl.classList.remove('bad');
+      joinBtn.classList.add('hidden');
+    } else if (lay.bothFinish) {
+      gapEl.textContent = 'Both routes have 🏁 Finish!';
+      gapEl.classList.remove('bad');
+      joinBtn.classList.add('hidden');
+    } else if (gi) {
+      joinBtn.classList.remove('hidden');
+      const hTxt = gi.heightDiff > 0.1 ? `, Δh ${gi.heightDiff.toFixed(1)}m` : '';
+      if (gi.canMerge) {
+        gapEl.textContent = `Ends: ${gi.dist.toFixed(1)}m apart${hTxt} · Ready to auto-join`;
+        gapEl.classList.remove('bad');
+        joinBtn.disabled = false;
+      } else {
+        gapEl.textContent = `⛔ ${gi.reason}`;
+        gapEl.classList.add('bad');
+        joinBtn.disabled = false; // allow click so user gets clear toast too
+      }
+    }
+  } else {
+    forkBar.classList.add('hidden');
+  }
+
+  const count = totalPieceCount(t);
+  let status = 'needs 🏁 Finish (or close the loop)';
+  if (lay.closed) status = '🔁 circuit ready';
+  else if (fin) status = lay.bothFinish ? '🏁 both routes ready' : '🏁 ready';
+  else if (t.fork && !t.fork.merged) {
+    if (lay.fork.leftHasFinish && !lay.fork.rightHasFinish) status = 'Right route needs 🏁 Finish';
+    else if (lay.fork.rightHasFinish && !lay.fork.leftHasFinish) status = 'Left route needs 🏁 Finish';
+    else status = 'add 🏁 to both routes, or ⋏ Auto-Join Merge';
+  }
+  $('buildInfo').textContent = `${count} pieces · ${status}`;
+
+  if (selValid()) {
+    const arr = branchArray(t, t.fork ? G.selBranch : 'main');
+    const brTag = t.fork ? ` [${G.selBranch}]` : '';
+    $('selInfo').innerHTML = `Selected: <b>${arr[G.sel] === 'start' ? 'Start' : label(arr[G.sel])}</b> (#${G.sel}${brTag})`;
+  } else {
+    $('selInfo').textContent = t.fork ? `Building on ${G.activeRoute.toUpperCase()} route · Tap any piece to select` : 'Tap a track piece to select it';
+  }
+  $('btnDelete').disabled = !(selValid() && !(G.selBranch === 'main' && G.sel === 0));
   $('btnUndo').disabled = G.hist.length === 0;
+
   const hint = selValid()
     ? (ins ? 'Palette adds a piece AFTER the selected one. Yellow ghost = fits, red = blocked.' : 'Palette REPLACES the selected piece.')
-    : (fin ? 'Palette adds before 🏁 Finish. Tap a piece to edit the middle.' : lay.twinOpen ? 'Lanes are split: add pieces, then ⋏ Merge them.' : 'Snap pieces onto the end. Tap a piece to select it.');
+    : (t.fork && !t.fork.merged && !fin
+      ? `Building ${G.activeRoute.toUpperCase()} route. Switch Left/Right tabs, finish both routes, or tap ⋏ Auto-Join Merge.`
+      : fin ? 'Palette adds before 🏁 Finish. Tap a piece to edit the middle.' : 'Snap pieces onto the end. Tap a piece to select it.');
   msg(lay.closed && !selValid() ? `Circuit closed! 🔁 ${G.S ? G.S.laps || 3 : 3} laps. ▶ Test race, or tap a piece to edit it.` : fin && !selValid() ? 'Track complete! ▶ Test race, or tap a piece to edit it.' : hint);
   document.querySelectorAll('.piece').forEach((b) => b.classList.toggle('dis', !planEdit(b.dataset.type).ok));
-  updateSelection(); updateGhost(); hud();
+  updateSelection(); updateBranchHighlight(); updateGhost(); hud();
 }
+
 function updateSelection() {
   if (G.hl) { world.scene.remove(G.hl); G.hl.traverse((o) => { if (o.geometry) o.geometry.dispose(); }); G.hl = null; }
   if (G.mode !== 'build' || !selValid() || !G.S) return;
-  G.hl = buildHighlight(G.S, G.sel);
+  G.hl = buildHighlight(G.S, G.sel, G.S.isFork ? G.selBranch : 'main');
   if (G.hl) world.scene.add(G.hl);
+}
+function updateBranchHighlight() {
+  if (G.branchHl) { world.scene.remove(G.branchHl); G.branchHl.geometry.dispose(); G.branchHl = null; }
+  if (G.mode !== 'build' || !G.S || !G.S.isFork) return;
+  G.branchHl = buildBranchHighlight(G.S, G.activeRoute);
+  if (G.branchHl) world.scene.add(G.branchHl);
 }
 function updateGhost() {
   if (G.ghost) { world.scene.remove(G.ghost); G.ghost.geometry.dispose(); G.ghost = null; }
   if (G.mode !== 'build') return;
   const pl = planEdit(G.ghostType);
-  if (pl.kind === 'noop') return;
-  G.ghost = buildGhost(pl.pieces, pl.idx, pl.ok);
+  if (pl.kind === 'noop' || !pl.track) return;
+  G.ghost = buildGhost(pl.track, pl.idx, pl.ok, pl.branch || 'main');
   if (G.ghost) world.scene.add(G.ghost);
 }
+
 $('btnUndo').onclick = undo; $('btnClear').onclick = clearTrack; $('btnNew').onclick = newBlank;
 $('btnDelete').onclick = deleteSel; $('btnTest').onclick = () => enterRace();
 $('modeIns').onclick = () => { G.editMode = 'insert'; afterEdit(); };
 $('modeRep').onclick = () => { G.editMode = 'replace'; if (!selValid()) toast('Select a piece to replace', true); afterEdit(); };
+$('tabLeft').onclick = () => { unlockAudio(); setActiveRoute('left'); };
+$('tabRight').onclick = () => { unlockAudio(); setActiveRoute('right'); };
+$('tabAfter').onclick = () => { unlockAudio(); setActiveRoute('after'); };
+$('btnAutoJoin').onclick = () => { unlockAudio(); autoJoinMerge(); };
 
-// tap / click a placed piece to select it (ignore drags used for orbiting the camera)
+// tap / click a placed piece to select it (works across all fork branches!)
 const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), downs = new Map();
 canvas.addEventListener('pointerdown', (e) => { downs.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now(), multi: downs.size > 0 }); if (downs.size > 1) downs.forEach((d) => (d.multi = true)); });
 canvas.addEventListener('pointercancel', (e) => downs.delete(e.pointerId));
@@ -425,23 +702,31 @@ function pickAt(cx, cy) {
   const r = canvas.getBoundingClientRect();
   ndc.set(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
   camera.updateMatrixWorld(); ray.setFromCamera(ndc, camera);
-  const S = G.S; let best = -1, bs = 1e9;
-  for (let i = 0; i < S.n; i += 2) {
-    const p = S.pos[i], lat = Math.sqrt(ray.ray.distanceSqToPoint(p)), cd = ray.ray.origin.distanceTo(p);
-    if (lat > Math.max(0.9, cd * 0.035)) continue;
-    const score = lat / Math.max(0.9, cd * 0.035) + cd * 0.004; // nearest to the cursor, front pieces win ties
-    if (score < bs) { bs = score; best = i; }
+  const S = G.S;
+  let bestHit = null, bs = 1e9;
+  const segs = S.allSegments || [S];
+  for (const seg of segs) {
+    for (let i = 0; i < seg.n; i += 2) {
+      const p = seg.pos[i], lat = Math.sqrt(ray.ray.distanceSqToPoint(p)), cd = ray.ray.origin.distanceTo(p);
+      if (lat > Math.max(0.9, cd * 0.035)) continue;
+      const score = lat / Math.max(0.9, cd * 0.035) + cd * 0.004;
+      if (score < bs) {
+        bs = score;
+        const localPi = seg.piece[i];
+        const pc = seg.placed[localPi];
+        bestHit = S.isFork && pc ? { branch: pc.branch, index: pc.index } : { branch: 'main', index: localPi };
+      }
+    }
   }
-  if (best < 0) { if (G.sel != null) { selectPiece(null); } return; }
-  const pi = S.piece[best];
-  if (pi === G.sel) { selectPiece(null); return; }
-  sfx('snap'); selectPiece(pi);
+  if (!bestHit) { if (G.sel != null) selectPiece(null); return; }
+  if (bestHit.index === G.sel && (!S.isFork || bestHit.branch === G.selBranch)) { selectPiece(null); return; }
+  sfx('snap'); selectPiece(bestHit.index, bestHit.branch);
 }
 
 // ---------- modes ----------
 function setTrackSceneVisible(v) { world.scene.visible = v; }
 function loadLevel(idx, mode) {
-  G.levelIdx = idx; G.sel = null; G.hist = []; hideResult();
+  G.levelIdx = idx; G.sel = null; G.selBranch = 'main'; G.activeRoute = 'left'; G.hist = []; hideResult();
   if (level().type === 'space') { enterSpace(); return; }
   rebuildTrack();
   if (mode === 'build') enterBuild(); else enterRace();
@@ -466,13 +751,13 @@ function enterRace() {
 }
 function restartRace() {
   const R = G.race; Object.assign(R, { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0, finishCount: 0, resultsShown: false, playerFinishT: null });
-  G.laneManual = false;
+  G.laneManual = false; G.loopCamBlend = 0; G.activeLoopInfo = null; G.camLatOff = 0.85;
   setupGrid(); placeCarMesh(true); snapCam();
-  const fin = level().pieces[level().pieces.length - 1] === 'finish';
-  const split = G.S.hasSplit ? ' At ⋎ splits pick a lane with ← → (inside lane on a curve is shorter!).' : '';
+  const t = curTrack(), lay = layout(t), fin = isTrackComplete(t, lay);
+  const split = G.S.hasSplit ? ' At ⋎ splits steer ← → to pick your route!' : '';
   const rivals = ` ${G.aiCount} AI rival${G.aiCount > 1 ? 's' : ''}: steer ← → to pass.`;
   msg((G.S.closed ? `Circuit, ${G.S.laps} laps! Hold ▶ Gas (↑) to go!`
-    : fin ? 'Hold ▶ Gas (↑) to go!' : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.') + (fin || G.S.closed ? rivals : ''));
+    : fin ? 'Hold ▶ Gas (↑) to go!' : 'This track has no 🏁 Finish yet — open 🔧 Build to add one.') + (fin || G.S.closed ? split + rivals : ''));
   updateLaneUI();
   hideResult(); hud();
 }
@@ -482,7 +767,7 @@ function enterSpace() {
   space.reset(); space.camera.position.set(3, -6, 60); msg(space.msg); showPanels();
   $('time').textContent = '0.00';
 }
-function restart() { if (G.mode === 'space') enterSpace(); else if (G.mode === 'race') restartRace(); else clearTrack(); } // (clear is undoable)
+function restart() { if (G.mode === 'space') enterSpace(); else if (G.mode === 'race') restartRace(); else clearTrack(); }
 
 $('btnBuild').onclick = () => { unlockAudio(); enterBuild(); };
 $('btnRace').onclick = () => { unlockAudio(); G.mode === 'space' ? enterSpace() : enterRace(); };
@@ -539,7 +824,6 @@ function setRivalsVisible(v) {
   G.markers[0].visible = v && G.mode === 'race';
 }
 function syncRivals() {
-  // make sure there are exactly aiCount AI cars
   while (G.rivals.length > G.aiCount) {
     const r = G.rivals.pop(); world.scene.remove(r.mesh); world.scene.remove(r.marker);
   }
@@ -556,31 +840,24 @@ function syncRivals() {
   G.carMeshes = [G.carMesh].concat(G.rivals.map((r) => r.mesh));
   G.markers = [G.markers[0]].concat(G.rivals.map((r) => r.marker));
 }
-// Staggered starting grid: two columns, rows going back from the start line area.
 function setupGrid() {
   syncRivals();
   const n = G.cars.length, S = G.S;
-  // staggered two-column grid starting just after s = 0, so every car gets the full run-up to the first
-  // booster / loop. The player starts on the back row (left); rivals line up ahead, 2.3 apart per row.
+  const trunk = S.isFork ? S.trunk : S;
+  const maxGridS = Math.max(0.6, trunk.total - 1.2);
+  const spacing = Math.min(2.3, maxGridS / Math.max(1, Math.ceil(n / 2)));
   const slot = (k) => ({ row: Math.floor(k / 2), col: k % 2 === 0 ? -0.62 : 0.62 });
   G.cars.forEach((car, i) => {
-    const k = i === 0 ? n - 1 : i - 1; // player takes the last grid slot
+    const k = i === 0 ? n - 1 : i - 1;
     const { row, col } = slot(k);
     car.lap = 0; car.wantLane = 1; car.laneManual = false; car.pace = 1; car.splitCount = 0; car.aiSplitFor = -1; car.passT = 0;
-    car.gridS = 0.6 + row * 2.3; car.gridLat = col;
-    resetCar(car, S, car.gridS, 0, col);
+    car.gridS = Math.min(maxGridS, 0.6 + row * spacing); car.gridLat = col;
+    resetCar(car, S, car.gridS, 0, col, 'trunk');
   });
   setRivalsVisible(G.mode === 'race');
   updateRaceHud();
 }
-function progressOf(car) {
-  const S = G.S;
-  let s = car.s;
-  if (car.mode === 'air' || car.mode === 'crash') { // estimate from position while off the road
-    s = car.s;
-  }
-  return car.lap * S.total + s;
-}
+function progressOf(car) { return trackProgress(G.S, car); }
 function raceOrder() {
   return G.cars.slice().sort((a, b) => {
     const af = a.finishTime != null, bf = b.finishTime != null;
@@ -590,7 +867,6 @@ function raceOrder() {
     return progressOf(b) - progressOf(a);
   });
 }
-function playerRank() { return raceOrder().indexOf(G.car) + 1; }
 let hudTick = 0;
 function updateRaceHud() {
   if (G.mode !== 'race' || !G.S) return;
@@ -608,6 +884,17 @@ function updateRaceHud() {
     const place = c.finishPlace || (k + 1);
     return `<span class="sb${c.idx === 0 ? ' me' : ''}" title="${c.idx === 0 ? 'You' : c.name}"><i>${place}</i><b style="background:${col}">${c.num}</b></span>`;
   }).join('');
+
+  // Split approach arrow indicator
+  const arr = $('splitArrow');
+  if (G.S.isFork && G.car.seg === 'trunk' && G.race.state === 'go' && (G.S.trunk.total - G.car.s) < 16) {
+    const left = G.car.wantLane < 0;
+    arr.textContent = left ? '⋎ FORK AHEAD · ◀ LEFT ROUTE' : '⋎ FORK AHEAD · RIGHT ROUTE ▶';
+    arr.classList.toggle('right', !left);
+    arr.classList.remove('hidden');
+  } else {
+    arr.classList.add('hidden');
+  }
 }
 function setAiCount(n) {
   n = Math.min(7, Math.max(1, n | 0));
@@ -621,18 +908,19 @@ $('aiMinus').onclick = () => { unlockAudio(); setAiCount(G.aiCount - 1); };
 $('aiPlus').onclick = () => { unlockAudio(); setAiCount(G.aiCount + 1); };
 
 // ---------- race simulation ----------
-function S_types_loop(car) { return G.S.types[car.lastPiece] === 'loop'; }
 function respawn(car) {
-  // go back to the start of the previous piece, and further back past any booster just before a loop,
-  // so the respawn push is always enough to clear the loop again
+  const seg = segPath(G.S, car.seg);
+  const segName = car.seg;
   let p = Math.max(0, car.lastPiece - 1);
-  if (S_types_loop(car) ) { let q = p; while (q > 0 && p - q < 3 && G.S.types[q] !== 'booster') q--; if (G.S.types[q] === 'booster') p = q; }
-  let s = (G.S.pieceStart[p] || 0) * G.S.ds;
-  const lat = car.lat;
+  if (seg.types[car.lastPiece] === 'loop') {
+    let q = p;
+    while (q > 0 && p - q < 3 && seg.types[q] !== 'booster') q--;
+    if (seg.types[q] === 'booster') p = q;
+  }
+  const s = (seg.pieceStart[p] || 0) * seg.ds;
   const lap = car.lap;
-  resetCar(car, G.S, s, 19, 0);
+  resetCar(car, G.S, s, 19, 0, segName);
   car.lap = lap;
-  return lat;
 }
 function stepRace() {
   const R = G.race, car = G.car, S = G.S;
@@ -651,7 +939,6 @@ function stepRace() {
   updateSlipstream(G.cars, S);
   if (hits.some(([i, j]) => i === 0 || j === 0) && G.car.bumpCd <= 0) { G.car.bumpCd = 0.5; }
 
-  // player events (sounds, toasts, scoring)
   for (const e of car.events) {
     if (e === 'boost') { if (racing) R.boosts++; toast('BOOST!'); sfx('boost'); }
     if (e === 'loopDone') { if (racing) R.loops++; toast('LOOP!'); sfx('loop'); }
@@ -660,12 +947,12 @@ function stepRace() {
     if (e === 'launch') sfx('jump');
     if (e === 'crash') { toast('CRASH!'); sfx('crash'); msg(car.crashMsg + ' Respawning…'); }
     if (e === 'lap' && !car.finished && car.lap < S.laps) { toast(`LAP ${car.lap + 1}/${S.laps}`); sfx('loop'); msg(`Lap ${car.lap + 1} of ${S.laps}`); }
-    if (e === 'split') { toast(car.laneSide < 0 ? '← LEFT LANE' : 'RIGHT LANE →'); }
-    if (e === 'merge') { if (!car.laneManual) car.wantLane = -car.wantLane; car.laneManual = false; G.laneManual = false; updateLaneUI(); } // alternate by default
+    if (e === 'split') { toast(car.laneSide < 0 ? '← LEFT ROUTE' : 'RIGHT ROUTE →'); }
+    if (e === 'merge') { if (!car.laneManual) car.wantLane = -car.wantLane; car.laneManual = false; G.laneManual = false; updateLaneUI(); }
     if (e === 'finish') { recordFinish(car); if (racing) finishRace(); }
   }
   car.events.length = 0;
-  // AI events
+
   for (const c of G.rivals.map((r) => r.car)) {
     for (const e of c.events) {
       if (e === 'merge') { c.splitCount++; if (!c.laneManual) c.wantLane = -c.wantLane; }
@@ -679,29 +966,34 @@ function stepRace() {
     respawn(car); placeCarMesh(true); snapCam(); msg("Back on track with a helpful push!");
     setTimeout(() => { if (G.race.state === 'go' && G.car.mode === 'track') msg(''); }, 1800);
   }
-  // after the player finishes, let rivals finish too, then refresh the results table
   if (R.state === 'done' && !R.resultsShown) {
     const allDone = G.cars.every((c) => c.finishTime != null);
-    if (allDone || R.time - R.playerFinishT > 25) {
-      // cars still racing are ranked by progress; give them an estimated time
-      R.resultsShown = true;
-    }
+    if (allDone || R.time - R.playerFinishT > 25) R.resultsShown = true;
     if ((hudTick++ % 15) === 0 || R.resultsShown) showRaceResult();
   }
   if ((hudTick++ % 6) === 0) updateRaceHud();
 }
 
-// ---------- car + camera visuals ----------
+// ---------- car + v6 chase & loop-profile camera visuals ----------
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _side = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+
+// v6: compute exact concave-curve sagitta lift so wheels sit flush on loops and neither wheels nor nose poke through.
+export function loopCurvatureLift(kUp) {
+  const k = Math.max(0, kUp || 0);
+  if (k <= 0.01) return 0.015;
+  const R = 1 / k;
+  const sag = (z) => (z < R ? R - Math.sqrt(R * R - z * z) : z * z * k * 0.5);
+  return Math.max(sag(0.58), sag(1.04) - 0.18) + 0.025;
+}
+
 function placeCarMesh(snap) {
   placeOne(G.car, G.carMesh, snap);
   G.markers[0].visible = G.mode === 'race';
   placeMarker(G.markers[0], G.carMesh);
-  if (G.mode === 'race') G.rivals.forEach((r, k) => {
+  if (G.mode === 'race') G.rivals.forEach((r) => {
     placeOne(r.car, r.mesh, snap); placeMarker(r.marker, r.mesh); r.mesh.userData.glow.visible = !!r.car._boosting;
     r.marker.visible = r.mesh.visible;
-    // hide a rival's badge when its car is beside / behind the chase camera or right at the bottom edge,
-    // where the badge would float over the grass or the controls with its car out of view
     const ndc = r.mesh.position.clone().project(camera);
     if (ndc.z > 1 || ndc.y < -0.82) r.marker.visible = false;
   });
@@ -711,9 +1003,7 @@ function placeMarker(marker, mesh) {
   marker.quaternion.identity();
   const badge = marker.children[0];
   if (badge && badge.userData.badge) {
-    badge.quaternion.copy(camera.quaternion); // face the camera
-    // keep number badges a steady on-screen size: cars near the chase camera (rivals ahead on the grid)
-    // would otherwise get huge badges that cover the road and the cars
+    badge.quaternion.copy(camera.quaternion);
     const dist = camera.position.distanceTo(marker.position);
     badge.scale.setScalar(0.62 * Math.min(1.15, Math.max(0.55, dist / 9)));
   } else if (badge && badge.isMesh) marker.rotation.y = performance.now() / 600;
@@ -722,46 +1012,147 @@ function placeOne(car, mesh, snap) {
   if (car.mode === 'track' || car.mode === 'done') {
     _side.crossVectors(car.T, car.U).normalize();
     _m.makeBasis(_side, car.U, car.T.clone().negate()); _q.setFromRotationMatrix(_m);
-    mesh.position.copy(car.pos).addScaledVector(car.U, 0.02);
+    const lift = loopCurvatureLift(car.kUp);
+    mesh.position.copy(car.pos).addScaledVector(car.U, lift);
+    // v6: zero-lag exact track orientation so high-speed loops never pitch-lag into the track
+    mesh.quaternion.copy(_q);
+    return;
   } else if (car.mode === 'air') {
     const f = car.vel.clone().normalize(), up = new THREE.Vector3(0, 1, 0);
     up.addScaledVector(f, -up.dot(f)).normalize(); _side.crossVectors(f, up);
     _m.makeBasis(_side, up, f.negate()); _q.setFromRotationMatrix(_m);
     mesh.position.copy(car.pos);
-  } else { // crash tumble
+  } else {
     mesh.position.copy(car.pos); mesh.rotateX(0.2); mesh.rotateZ(0.13); return;
   }
   if (snap) mesh.quaternion.copy(_q); else mesh.quaternion.slerp(_q, 0.35);
 }
+
+// Detect if player car is inside or just approaching a loop on its current segment.
+function findNearbyLoop() {
+  const car = G.car, S = G.S;
+  if (!S || car.mode !== 'track') return null;
+  const seg = segPath(S, car.seg);
+  if (!seg.loopCenters || seg.loopCenters.size === 0) return null;
+  const i = Math.min(seg.n - 1, Math.max(0, Math.floor(car.s / seg.ds)));
+  const pi = seg.piece[i];
+  if (seg.loopCenters.has(pi)) return seg.loopCenters.get(pi);
+  // Look ~3.5m ahead so the camera starts pulling out smoothly before entry
+  const iAhead = Math.min(seg.n - 1, i + Math.round(3.5 / seg.ds));
+  const piAhead = seg.piece[iAhead];
+  if (seg.loopCenters.has(piAhead)) return seg.loopCenters.get(piAhead);
+  return null;
+}
+
 function camHeading() {
   const car = G.car, S = G.S;
-  const pi = S.piece[Math.min(S.n - 1, Math.floor(car.s / S.ds))];
-  if (S.types[pi] === 'loop' && car.mode === 'track') {
-    const d = S.placed[pi].state.dir; return new THREE.Vector3([0, 1, 0, -1][d], 0, [-1, 0, 1, 0][d]);
+  const seg = segPath(S, car.seg);
+  const pi = seg.piece[Math.min(seg.n - 1, Math.max(0, Math.floor(car.s / seg.ds)))];
+  if (seg.types[pi] === 'loop' && car.mode === 'track' && seg.loopCenters && seg.loopCenters.has(pi)) {
+    return seg.loopCenters.get(pi).fwd.clone();
   }
   const src = car.mode === 'track' ? car.T : car.vel;
   const h = new THREE.Vector3(src.x, 0, src.z);
   return h.lengthSq() > 0.05 ? h.normalize() : null;
 }
+
 function chaseTarget() {
   const portrait = camera.aspect < 0.8;
-  const back = portrait ? 9 : 6.5, upH = portrait ? 4.5 : 3.0;
+  // v6: higher chase camera + slight lateral offset for clearer view of car & road ahead
+  const back = portrait ? 9.4 : 7.0;
+  const upH = portrait ? 5.4 : 4.1;
   const p = G.car.mode === 'crash' ? G.car.pos : G.carMesh.position;
-  return { pos: p.clone().addScaledVector(G.camHead, -back).add(new THREE.Vector3(0, upH, 0)),
-    look: p.clone().addScaledVector(G.camHead, 2.5).add(new THREE.Vector3(0, 0.6, 0)) };
-}
-const camLook = new THREE.Vector3();
-function snapCam() { const h = camHeading(); if (h) G.camHead.copy(h); const c = chaseTarget(); camera.position.copy(c.pos); camLook.copy(c.look); camera.lookAt(camLook); }
-function updateChaseCam(dt) {
-  const h = camHeading(); if (h) G.camHead.lerp(h, Math.min(1, dt * 4)).normalize();
-  const c = chaseTarget(), k = Math.min(1, dt * 5);
-  camera.position.lerp(c.pos, k); camLook.lerp(c.look, Math.min(1, dt * 8));
-  if (camera.position.y < 0.6) camera.position.y = 0.6;
-  camera.lookAt(camLook);
-  const v = Math.abs(G.car.v); camera.fov += ((55 + Math.min(18, v * 0.6)) - camera.fov) * Math.min(1, dt * 3); camera.updateProjectionMatrix();
+  const right = new THREE.Vector3().crossVectors(G.camHead, _up).normalize();
+  const lat = G.camLatOff * (portrait ? 0.78 : 1.0);
+  const normalPos = p.clone()
+    .addScaledVector(G.camHead, -back)
+    .addScaledVector(right, lat)
+    .add(new THREE.Vector3(0, upH, 0));
+  const normalLook = p.clone()
+    .addScaledVector(G.camHead, 3.0)
+    .add(new THREE.Vector3(0, 0.55, 0));
+
+  const b = G.loopCamBlend;
+  if (b > 1e-3 && G.activeLoopInfo) {
+    const info = G.activeLoopInfo;
+    const smB = b * b * (3 - 2 * b);
+    const sideDist = portrait ? 12.0 : 9.8;
+    const upLoop = portrait ? 4.2 : 3.2;
+    const loopPos = info.center.clone()
+      .addScaledVector(info.side, sideDist)
+      .addScaledVector(info.fwd, -2.2)
+      .add(new THREE.Vector3(0, upLoop, 0));
+    const loopLook = info.center.clone().lerp(p, 0.35);
+    return {
+      pos: normalPos.lerp(loopPos, smB),
+      look: normalLook.lerp(loopLook, smB),
+    };
+  }
+  return { pos: normalPos, look: normalLook };
 }
 
-// ---------- v5 slipstream visuals: streaks beside the player + a HUD tag ----------
+// Keep camera outside all track geometry (never clips through decks or loops).
+function enforceCameraClearance(pos) {
+  if (!G.S) return;
+  const segs = G.S.allSegments || [G.S];
+  const minClear = 1.45;
+  const minClearSq = minClear * minClear;
+  for (const seg of segs) {
+    for (let i = 0; i < seg.n; i += 4) {
+      const tp = seg.pos[i];
+      const dx = pos.x - tp.x, dy = pos.y - tp.y, dz = pos.z - tp.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < minClearSq) {
+        const d = Math.sqrt(d2) || 0.01;
+        const push = minClear - d + 0.15;
+        if (dy >= -0.2) pos.y += push;
+        else { pos.x += (dx / d) * push; pos.y += push * 0.7; pos.z += (dz / d) * push; }
+      }
+    }
+  }
+  if (pos.y < 0.8) pos.y = 0.8;
+}
+
+const camLook = new THREE.Vector3();
+function snapCam() {
+  const h = camHeading(); if (h) G.camHead.copy(h);
+  const c = chaseTarget();
+  camera.position.copy(c.pos); enforceCameraClearance(camera.position);
+  camLook.copy(c.look); camera.lookAt(camLook);
+}
+function updateChaseCam(dt) {
+  const h = camHeading(); if (h) G.camHead.lerp(h, Math.min(1, dt * 4)).normalize();
+
+  // Gentle curve-outside lateral offset (base +0.85 right, nudged slightly outside turns)
+  let targetLat = 0.85;
+  if (G.S && G.car.mode === 'track') {
+    const seg = segPath(G.S, G.car.seg);
+    const i = Math.min(seg.n - 1, Math.max(0, Math.floor(G.car.s / seg.ds)));
+    const kS = seg.kSide[i] || 0;
+    targetLat = Math.max(-1.0, Math.min(1.05, 0.85 - kS * 1.4));
+  }
+  G.camLatOff += (targetLat - G.camLatOff) * Math.min(1, dt * 2.5);
+
+  // Smooth loop profile camera blend
+  const loopInfo = findNearbyLoop();
+  if (loopInfo) {
+    G.activeLoopInfo = loopInfo;
+    G.loopCamBlend = Math.min(1, G.loopCamBlend + dt * 3.2);
+  } else {
+    G.loopCamBlend = Math.max(0, G.loopCamBlend - dt * 2.4);
+  }
+
+  const c = chaseTarget(), k = Math.min(1, dt * 5.5);
+  camera.position.lerp(c.pos, k);
+  enforceCameraClearance(camera.position);
+  camLook.lerp(c.look, Math.min(1, dt * 8));
+  camera.lookAt(camLook);
+  const v = Math.abs(G.car.v);
+  camera.fov += ((55 + Math.min(16, v * 0.55)) - camera.fov) * Math.min(1, dt * 3);
+  camera.updateProjectionMatrix();
+}
+
+// ---------- v5 slipstream visuals ----------
 const slipLines = (() => {
   const g = new THREE.Group(); g.visible = false;
   const mat = new THREE.MeshBasicMaterial({ color: 0xbff6ff, transparent: true, opacity: 0.55, depthWrite: false });
@@ -798,16 +1189,20 @@ window.addEventListener('keydown', (e) => {
   if (k === 'b' && G.mode !== 'build') enterBuild();
   if (G.mode === 'build') {
     if (KEY_PIECE[k]) addPiece(KEY_PIECE[k]);
+    if (k === '[') setActiveRoute('left');
+    if (k === ']') setActiveRoute('right');
     if (k === 'z') undo();
     if (k === 'delete' || k === 'backspace') deleteSel();
     if (k === 'q') { G.editMode = G.editMode === 'insert' ? 'replace' : 'insert'; afterEdit(); }
     if (k === 'escape') selectPiece(null);
     if (k === 'arrowleft' || k === 'arrowright') {
-      const n = curPieces().length, d = k === 'arrowright' ? 1 : -1;
-      selectPiece(selValid() ? Math.min(n - 1, Math.max(0, G.sel + d)) : (d > 0 ? 0 : n - 1));
+      const t = curTrack();
+      const br = t.fork ? (selValid() ? G.selBranch : G.activeRoute) : 'main';
+      const arr = branchArray(t, br);
+      const n = arr.length, d = k === 'arrowright' ? 1 : -1;
+      if (n > 0) selectPiece(selValid() ? Math.min(n - 1, Math.max(0, G.sel + d)) : (d > 0 ? 0 : n - 1), br);
     }
     if (k === 'enter') enterRace();
-    // v5 view shortcuts (WASD pans while held, see updateBuildView)
     if (k === 'f') fitTrack();
     if (k === 't') toggleTopView();
     if (k === 'g') goToSelected();
@@ -831,15 +1226,13 @@ function hold(btn, name) {
   btn.addEventListener('pointerleave', off); btn.addEventListener('pointercancel', off);
 }
 hold($('btnGas'), 'gas'); hold($('btnBrake'), 'brake');
-// twin lanes: choose which lane to take at the next Split (locked while on the split lanes)
 function chooseLane(side) {
   G.car.wantLane = side; G.car.laneManual = true; G.laneManual = true; updateLaneUI();
-  if (G.car.laneLocked && G.car.laneSide !== side) toast('Lane set for the next split');
+  if (G.car.laneLocked && G.car.laneSide !== side) toast('Route set for the next split');
 }
 function updateLaneUI() {
   $('btnLaneL').classList.toggle('on', touch.left); $('btnLaneR').classList.toggle('on', touch.right);
 }
-// Left/Right touch buttons: hold to steer; the press also picks that side for the next Split.
 for (const [id, name, side] of [['btnLaneL', 'left', -1], ['btnLaneR', 'right', 1]]) {
   const b = $(id);
   b.addEventListener('pointerdown', (e) => { e.preventDefault(); unlockAudio(); touch[name] = true; chooseLane(side); });
