@@ -66,7 +66,14 @@ async function run(w, h, tag, mobile) {
     if (opts.buildShot) await shot(opts.buildShot);
     if (opts.inspect) await opts.inspect();
     await page.click('#btnTest'); await page.waitForTimeout(300);
-    if (opts.lane) { if (mobile) await page.locator(opts.lane < 0 ? '#btnLaneL' : '#btnLaneR').dispatchEvent('pointerdown'); else await page.keyboard.press(opts.lane < 0 ? 'ArrowLeft' : 'ArrowRight'); }
+    // Tap the touch steering button like the keyboard press; holding it would keep steering at every split.
+    if (opts.lane) {
+      if (mobile) {
+        const b = page.locator(opts.lane < 0 ? '#btnLaneL' : '#btnLaneR');
+        await b.dispatchEvent('pointerdown');
+        await b.dispatchEvent('pointerup');
+      } else await page.keyboard.press(opts.lane < 0 ? 'ArrowLeft' : 'ArrowRight');
+    }
     await gas(true);
     const lanesSeen = new Set(); const offs = []; let lapsSeen = 0, raceShot = false;
     const t0 = Date.now();
@@ -155,3 +162,4 @@ await run(390, 844, 'mobile-390x844', true);
 await browser.close();
 console.log('ERRORS:', errors.length ? '\n' + errors.join('\n') : 'none');
 console.log('FAILS:', fails.length ? fails.join('; ') : 'none');
+if (fails.length || errors.length) process.exitCode = 1;
