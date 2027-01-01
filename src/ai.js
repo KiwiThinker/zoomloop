@@ -1,4 +1,5 @@
 // v4 AI racers: pace, cornering, inside lines, overtaking and split-lane choices.
+// v5: fair top speed (never above the player's), easing off when just ahead, and no blocking.
 import { sampleAt, LANE } from './track.js';
 import { trackGap, latBounds, laneCenter } from './physics.js';
 
@@ -58,7 +59,17 @@ export function aiDrive(car, cars, S, raceTime) {
   let band = 1;
   if (gapP > 6) band = 1 + Math.min(0.07, (gapP - 6) * 0.004);
   else if (gapP < -6) band = 1 - Math.min(0.06, (-gapP - 6) * 0.004);
+  // v5: an AI car just ahead of the player (within ~8 units) eases off a little, so a well-driven
+  // player can close in and use the slipstream to pass. Fades in over the first 1.5 units.
+  const lead = -gapP; // >0: this AI car is ahead of the player
+  if (lead > -2.5 && lead <= 8) {
+    // full ease while the player is within ~5 units behind or alongside; fades out toward 8 ahead / 2.5 behind
+    const f = lead > 5 ? (8 - lead) / 3 : lead < -1 ? (lead + 2.5) / 1.5 : 1;
+    band *= 1 - 0.07 * Math.max(0, Math.min(1, f));
+  }
   car.pace = P.pace * band * (car.aiPaceJitter || 1);
+  // v5: personality lives in acceleration (pace still scales the motor), cornering and lines,
+  // never in a higher top speed (physics caps an AI car's motor top speed at the player's).
 
   // --- steering target (offset within the current road / lane) ---
   const [lo, hi] = latBounds(car, q.lane);
@@ -121,6 +132,24 @@ export function aiDrive(car, cars, S, raceTime) {
       // drift toward the chosen side before the split so the branch looks natural
     }
     if (soon.laneMax > 1e-3 && !blocker) target = car.wantLane * 0.6;
+  }
+
+  // --- v5: no blocking. If a car alongside or just behind is on one side (trying to pass),
+  // don't steer across into its path: hold the current line, or ease away if already overlapping.
+  for (const o of cars) {
+    if (o === car || (o.mode !== 'track' && o.mode !== 'done') || o.finished) continue;
+    if (Math.abs(o.pos.y - car.pos.y) > 1.0) continue;
+    const d = trackGap(S, car.s, o.s);            // <0: o is behind this car
+    if (d > 1.0 || d < -3.8) continue;
+    const dl = o.lat - car.lat;
+    if (Math.abs(dl) < 0.3 || Math.abs(dl) > 2.3) continue; // directly behind, or well clear
+    const side = Math.sign(dl);                   // the passing car is on this side
+    // never steer toward the passer; if it is close alongside / tucked in behind on that side, ease away
+    // a little so there is room to get by (a centred car would otherwise leave too little room at the edge)
+    const giveRoom = Math.abs(dl) < 1.3 && d < 0.4;
+    if ((target - car.lat) * side > 0 || giveRoom) {
+      target = giveRoom ? car.lat - side * 0.35 : car.lat;
+    }
   }
 
   target = Math.min(hi, Math.max(lo, target));

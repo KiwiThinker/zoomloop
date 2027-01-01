@@ -21,7 +21,7 @@ export function makeCar() {
     lastPiece: 0, events: [], lap: 0, laneSide: 1, wantLane: 1, laneLocked: false, laneOff: 0,
     // v4
     lat: 0, latV: 0, rel: 0, pace: 1, idx: 0, ai: false, finished: false, finishTime: null, finishPlace: 0,
-    airLat: 0, bumpCd: 0, gridS: 0, gridLat: 0 };
+    airLat: 0, bumpCd: 0, gridS: 0, gridLat: 0, slip: 0 };
 }
 
 // Sideways centre of the road the car is on, measured from the centreline (0 on single track).
@@ -79,9 +79,13 @@ export function stepCar(car, S, input) {
       car.events.push('launch'); return;
     }
     const pace = car.pace || 1;
+    // v5 slipstream: a car tucked in behind another gets a small accel + top-speed bonus
+    const slip = 1 + SLIP_BONUS * (car.slip || 0);
+    // v5 fair speed: an AI car's motor top speed never exceeds the player's
+    const topPace = car.ai ? Math.min(1, pace) : pace;
     let a = -G_TRACK * q.t.y - ROLL * car.v - DRAG * car.v * Math.abs(car.v);
     if (car.finished) { input = { gas: 0, brake: car.v > 0.5 ? 1 : 0 }; }
-    if (input.gas && car.v < VMAX_MOTOR * pace) a += MOTOR * pace * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0); // toy motor slips on steep / upside-down track
+    if (input.gas && car.v < VMAX_MOTOR * topPace * slip) a += MOTOR * pace * slip * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0); // toy motor slips on steep / upside-down track
     if (input.brake) a -= Math.sign(car.v || 1) * BRAKE * input.brake;
     if (S.boost[i] && car.v < VMAX_BOOST) { a += BOOST; if (!car._boosting) car.events.push('boost'); car._boosting = true; }
     else car._boosting = false;
@@ -165,6 +169,32 @@ export function stepCar(car, S, input) {
 }
 
 function crash(car, msg) { car.mode = 'crash'; car.crashT = 0; car.crashMsg = msg; car.events.push('crash'); }
+
+// v5 slipstream: strength 0..1 for each car that sits close behind another car, roughly in line with it.
+export const SLIP_BONUS = 0.05;   // +5% accel and motor top speed at full slipstream
+export const SLIP_NEAR = 1.6;     // centre-to-centre gap where the draft starts (cars are 1.9 long)
+export const SLIP_FAR = 5.2;      // gap where the draft fades out
+export const SLIP_LAT = 1.0;      // max sideways offset (about one car width)
+export function updateSlipstream(cars, S) {
+  for (const car of cars) {
+    let best = 0;
+    if (car.mode === 'track' && !car.finished) {
+      for (const o of cars) {
+        if (o === car || o.mode !== 'track') continue;
+        if (Math.abs(o.pos.y - car.pos.y) > 1.0) continue;
+        const d = trackGap(S, car.s, o.s);           // >0: o is ahead of car
+        if (d < SLIP_NEAR || d > SLIP_FAR) continue;
+        const dl = Math.abs(o.lat - car.lat);
+        if (dl > SLIP_LAT) continue;
+        // full strength in the middle of the window, fading at both ends and toward the side
+        const along = Math.min(1, (d - SLIP_NEAR) / 0.5, (SLIP_FAR - d) / 1.2);
+        const side = 1 - Math.max(0, dl - 0.6) / (SLIP_LAT - 0.6);
+        best = Math.max(best, Math.max(0, along) * Math.max(0, side));
+      }
+    }
+    car.slip = best;
+  }
+}
 
 // Signed distance from a to b along the track (wrapped on circuits).
 export function trackGap(S, a, b) {

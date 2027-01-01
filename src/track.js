@@ -4,10 +4,10 @@ import * as THREE from 'three';
 export const CELL = 4;        // grid cell size (world units)
 export const STEP_H = 1.5;    // height of one ramp level
 export const BASE_Y = 0.35;   // track height at level 0
-export const TRACK_W = 2.6;   // road width (v4: wide enough for side-by-side racing)
+export const TRACK_W = 3.05;  // road width (v5: ~17% wider than v4's 2.6 for easier side-by-side passing)
 export const LOOP_R = 2.6;    // loop radius
 const LOOP_SHIFT = 1.6;       // sideways offset so loop entry/exit don't overlap
-export const LANE = 1.75;     // sideways offset of each twin lane between a Split and a Merge (v4: wider lanes)
+export const LANE = 2.05;     // sideways offset of each twin lane between a Split and a Merge (v5: ~17% more than v4's 1.75)
 export const LAPS = 3;        // laps to win on a closed circuit
 
 const DIRS = [ [0, -1], [1, 0], [0, 1], [-1, 0] ]; // N E S W  (x, z)

@@ -1,8 +1,8 @@
 // ZoomLoop – boot, game modes (build / race / space), input, HUD.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PIECES, PALETTE, validate, buildPath, layout, partnerOf } from './track.js';
-import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad } from './physics.js';
+import { PIECES, PALETTE, validate, buildPath, layout, partnerOf, LANE, BASE_Y, STEP_H } from './track.js';
+import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad, updateSlipstream } from './physics.js';
 import { AI_ROSTER, aiDrive } from './ai.js';
 import { makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildCar, decorateCar, buildMarker } from './render.js';
 import { SpaceLevel } from './space.js';
@@ -22,7 +22,16 @@ const world = makeWorld(renderer);
 const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 500);
 camera.position.set(14, 18, 22);
 const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true; controls.maxPolarAngle = Math.PI * 0.47; controls.minDistance = 6; controls.maxDistance = 120;
+controls.enableDamping = true; controls.dampingFactor = 0.12; controls.maxPolarAngle = Math.PI * 0.47; controls.minDistance = 6; controls.maxDistance = 120;
+// v5 build view: zoom far out, smooth wheel / pinch zoom, right-drag pans (Shift+left-drag pans too)
+controls.maxDistance = 700; controls.zoomSpeed = 0.9; controls.screenSpacePanning = true;
+controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
+camera.far = 3000; camera.updateProjectionMatrix();
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+window.addEventListener('keydown', (e) => { if (e.key === 'Shift' && G.mode === 'build') if (!V.top) controls.mouseButtons.LEFT = THREE.MOUSE.PAN; });
+window.addEventListener('keyup', (e) => { if (e.key === 'Shift') controls.mouseButtons.LEFT = V.top ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE; });
+window.addEventListener('blur', () => { controls.mouseButtons.LEFT = V.top ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE; });
 controls.enabled = false;
 const space = new SpaceLevel(renderer);
 
@@ -66,10 +75,11 @@ function hud() {
 }
 const KEYS = {
   race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split lane)<br><b>R</b> restart &nbsp; <b>B</b> build',
-  build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split <b>M</b> merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test',
+  build: '<b>Tap a piece</b> to select it &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split <b>M</b> merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace<br><b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test<br><b>Drag</b> rotate &nbsp; <b>Right-drag / Shift+drag</b> pan &nbsp; <b>Wheel</b> zoom<br><b>W A S D</b> pan &nbsp; <b>+ −</b> zoom &nbsp; <b>F</b> fit &nbsp; <b>T</b> top view &nbsp; <b>G</b> go to selected',
   space: '<b>← →</b> launch angle &nbsp; <b>↑ ↓</b> power<br><b>Space</b> launch / boost &nbsp; <b>R</b> retry',
 };
 function showPanels() {
+  document.body.dataset.mode = G.mode;
   $('builder').classList.toggle('hidden', G.mode !== 'build');
   $('raceCtl').classList.toggle('hidden', G.mode !== 'race');
   $('spaceCtl').classList.toggle('hidden', G.mode !== 'space');
@@ -77,6 +87,9 @@ function showPanels() {
   $('laneCtl').classList.remove('hidden'); // v4: Left/Right steer everywhere
   $('aiSel').classList.toggle('hidden', G.mode === 'space');
   $('standings').classList.toggle('hidden', G.mode !== 'race');
+  $('viewCtl').classList.toggle('hidden', G.mode !== 'build');
+  $('minimap').classList.toggle('hidden', G.mode !== 'build');
+  $('slipTag').classList.add('hidden');
   document.querySelector('.stat.pos').classList.toggle('hidden', G.mode !== 'race');
   $('keys').innerHTML = KEYS[G.mode];
   hud();
@@ -98,11 +111,159 @@ function trackBounds() {
 function frameBuildCamera() {
   const b = trackBounds(), c = b.getCenter(new THREE.Vector3()), size = Math.max(16, b.getSize(new THREE.Vector3()).length());
   const portrait = camera.aspect < 0.8;
+  V.goal = null;
   controls.target.copy(c);
   camera.position.copy(c).add(new THREE.Vector3(0.45, 1.0, 0.8).normalize().multiplyScalar(size * (portrait ? 1.8 : 1.15)));
   if (portrait) { controls.target.z += size * 0.15; camera.position.z += size * 0.15; }
-  camera.lookAt(c);
+  if (V.top) { const d = camera.position.distanceTo(controls.target); camera.position.set(controls.target.x, controls.target.y + d, controls.target.z + 0.01); }
+  camera.lookAt(controls.target);
+  updateFog();
 }
+
+// ---------- v5 build-view navigation ----------
+const V = { top: false, savedDir: null, goal: null, goalDist: null, keys: new Set() };
+G.view = V; G.controls = controls; G.camera = camera;
+function updateFog() {
+  // big / zoomed-out tracks should stay visible: push the fog back with the camera distance in build mode
+  const d = G.mode === 'build' ? camera.position.distanceTo(controls.target) : 0;
+  world.scene.fog.near = Math.max(60, d * 1.6); world.scene.fog.far = Math.max(160, d * 4 + 120);
+}
+function panBy(dx, dy) {
+  // dx: screen right, dy: screen up, in world units; moves camera and target together
+  V.goal = null;
+  camera.updateMatrixWorld();
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+  if (V.top) up.set(0, 0, -1).applyQuaternion(camera.quaternion).setY(0).normalize();
+  const m = right.multiplyScalar(dx).addScaledVector(up, dy);
+  camera.position.add(m); controls.target.add(m);
+}
+function zoomBy(f) {
+  V.goalDist = null;
+  const off = camera.position.clone().sub(controls.target);
+  const d = Math.min(controls.maxDistance, Math.max(controls.minDistance, off.length() * f));
+  camera.position.copy(controls.target).add(off.setLength(d));
+}
+function moveViewTo(p, dist) {
+  V.goal = p.clone(); V.goalDist = dist || null;
+}
+function fitTrack() { frameBuildCamera(); drawMinimap(); }
+function toggleTopView(on = !V.top) {
+  const t = controls.target.clone(), d = camera.position.distanceTo(t);
+  if (on && !V.top) {
+    V.savedDir = camera.position.clone().sub(t).normalize();
+    camera.position.set(t.x, t.y + d, t.z + 0.01);
+  } else if (!on && V.top) {
+    const dir = V.savedDir || new THREE.Vector3(0.45, 1.0, 0.8).normalize();
+    camera.position.copy(t).addScaledVector(dir, d);
+  }
+  V.top = on;
+  // top view stays straight down; in top view a plain drag / one finger pans instead of rotating
+  controls.enableRotate = !on;
+  controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+  controls.touches.ONE = on ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+  camera.lookAt(t);
+  $('btnTop').classList.toggle('on', on); $('btnTop').setAttribute('aria-pressed', String(on));
+}
+function selectedPoint() {
+  if (selValid() && G.S.pieceStart[G.sel] !== undefined) {
+    const a = G.S.pieceStart[G.sel];
+    const b = G.sel + 1 < curPieces().length && G.S.pieceStart[G.sel + 1] !== undefined ? G.S.pieceStart[G.sel + 1] : G.S.n - 1;
+    return G.S.pos[Math.floor((a + b) / 2)].clone();
+  }
+  const { end } = layout(curPieces()); return new THREE.Vector3(end.x, BASE_Y + end.level * STEP_H, end.z);
+}
+function goToSelected() {
+  const p = selectedPoint();
+  const d = camera.position.distanceTo(controls.target);
+  moveViewTo(p, d > 60 ? 36 : null); // from far out, come in closer so the piece is easy to see
+}
+function endPoint() { const { end } = layout(curPieces()); return new THREE.Vector3(end.x, BASE_Y + end.level * STEP_H, end.z); }
+// smooth camera motion toward V.goal, and keyboard panning
+const _panR = new THREE.Vector3();
+function updateBuildView(dt) {
+  const k = keys;
+  let dx = 0, dy = 0;
+  if (k.has('a')) dx -= 1; if (k.has('d')) dx += 1;
+  if (k.has('w')) dy += 1; if (k.has('s')) dy -= 1;
+  if (k.has('arrowup')) dy += 1; if (k.has('arrowdown')) dy -= 1;
+  if (dx || dy) {
+    const dist = camera.position.distanceTo(controls.target);
+    const sp = dist * 0.9 * dt, l = Math.hypot(dx, dy);
+    panBy(dx / l * sp, dy / l * sp);
+  }
+  if (k.has('+') || k.has('=')) zoomBy(1 - 1.2 * dt);
+  if (k.has('-') || k.has('_')) zoomBy(1 + 1.2 * dt);
+  if (V.goal) {
+    const e = 1 - Math.exp(-dt * 5);
+    const delta = V.goal.clone().sub(controls.target).multiplyScalar(e);
+    controls.target.add(delta); camera.position.add(delta);
+    if (V.goalDist) {
+      const off = camera.position.clone().sub(controls.target), d0 = off.length();
+      const d1 = d0 + (V.goalDist - d0) * e;
+      camera.position.copy(controls.target).add(off.setLength(d1));
+      if (Math.abs(d1 - V.goalDist) < 0.1) V.goalDist = null;
+    }
+    if (controls.target.distanceTo(V.goal) < 0.03 && !V.goalDist) V.goal = null;
+  }
+  updateFog();
+}
+
+// ---------- v5 minimap ----------
+const mm = $('minimap'), mmc = mm.getContext('2d');
+function mmTransform() {
+  const b = trackBounds(), w = mm.width, h = mm.height, pad = 14;
+  const sx = b.max.x - b.min.x, sz = b.max.z - b.min.z;
+  const sc = Math.min((w - pad * 2) / Math.max(4, sx), (h - pad * 2) / Math.max(4, sz));
+  const cx = (b.min.x + b.max.x) / 2, cz = (b.min.z + b.max.z) / 2;
+  return { sc, toPx: (x, z) => [w / 2 + (x - cx) * sc, h / 2 + (z - cz) * sc], toWorld: (px, py) => [cx + (px - w / 2) / sc, cz + (py - h / 2) / sc] };
+}
+function drawMinimap() {
+  if (G.mode !== 'build' || !G.S) return;
+  const T = mmTransform(), S = G.S, w = mm.width, h = mm.height;
+  mmc.clearRect(0, 0, w, h);
+  mmc.fillStyle = 'rgba(27,27,47,.72)'; mmc.fillRect(0, 0, w, h);
+  const line = (off, color, width) => {
+    mmc.strokeStyle = color; mmc.lineWidth = width; mmc.lineCap = 'round'; mmc.lineJoin = 'round';
+    mmc.beginPath();
+    for (let i = 0; i < S.n; i += 3) {
+      const o = off ? off(i) : 0;
+      const [x, y] = T.toPx(S.pos[i].x + S.side[i].x * o, S.pos[i].z + S.side[i].z * o);
+      if (i === 0) mmc.moveTo(x, y); else mmc.lineTo(x, y);
+    }
+    mmc.stroke();
+  };
+  if (S.hasSplit) { for (const sg of [-1, 1]) line((i) => sg * LANE * S.lane[i], '#ff9a3c', 3); }
+  else line(null, '#ff9a3c', 4);
+  // start + end markers
+  const [sx, sy] = T.toPx(S.pos[0].x, S.pos[0].z); mmc.fillStyle = '#33d17a'; mmc.beginPath(); mmc.arc(sx, sy, 4, 0, 7); mmc.fill();
+  const ep = endPoint(); const [ex, ey] = T.toPx(ep.x, ep.z); mmc.fillStyle = '#fff'; mmc.fillRect(ex - 3, ey - 3, 6, 6);
+  // selected piece
+  if (selValid() && S.pieceStart[G.sel] !== undefined) {
+    const p = selectedPoint(); const [x, y] = T.toPx(p.x, p.z);
+    mmc.strokeStyle = '#00e5ff'; mmc.lineWidth = 3; mmc.beginPath(); mmc.arc(x, y, 7, 0, 7); mmc.stroke();
+  }
+  // where the camera is looking: target dot + view direction wedge
+  const t = controls.target; const [tx, ty] = T.toPx(t.x, t.z);
+  const dir = t.clone().sub(camera.position); const dl = Math.hypot(dir.x, dir.z) || 1;
+  const ang = Math.atan2(dir.x / dl, -dir.z / dl); // screen angle: +z is down on the map
+  const reach = Math.min(34, Math.max(12, camera.position.distanceTo(t) * T.sc * 0.45));
+  mmc.fillStyle = 'rgba(255,225,77,.28)'; mmc.beginPath(); mmc.moveTo(tx, ty);
+  mmc.arc(tx, ty, reach, ang - Math.PI / 2 - 0.5, ang - Math.PI / 2 + 0.5); mmc.closePath(); mmc.fill();
+  mmc.fillStyle = '#ffe14d'; mmc.beginPath(); mmc.arc(tx, ty, 3.5, 0, 7); mmc.fill();
+}
+function minimapTap(e) {
+  const r = mm.getBoundingClientRect();
+  const px = (e.clientX - r.left) / r.width * mm.width, py = (e.clientY - r.top) / r.height * mm.height;
+  const [x, z] = mmTransform().toWorld(px, py);
+  moveViewTo(new THREE.Vector3(x, controls.target.y, z));
+}
+mm.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); minimapTap(e); });
+$('btnFit').onclick = () => { unlockAudio(); fitTrack(); };
+$('btnTop').onclick = () => { unlockAudio(); toggleTopView(); };
+$('btnGoto').onclick = () => { unlockAudio(); goToSelected(); };
+G.mmTransform = () => { const T = mmTransform(); return { sc: T.sc }; };
+G.mmToPx = (x, z) => mmTransform().toPx(x, z);
 
 // ---------- builder ----------
 // keyboard shortcuts: 1–8 as before, 9 = Finish, Y = Split, M = Merge
@@ -205,12 +366,13 @@ function selectPiece(i) {
   G.sel = i == null ? null : i; updateSelection(); afterEdit();
 }
 function keepSelInView() {
-  let q;
-  if (selValid() && G.S.pieceStart[G.sel] !== undefined) q = G.S.pos[G.S.pieceStart[G.sel]].clone();
-  else { const { end } = layout(curPieces()); q = new THREE.Vector3(end.x, 1, end.z); }
-  const p = q.project(camera);
+  // v5: glide the view to the edited piece / end of the track instead of jumping to a full reframe
+  const atEnd = !selValid() || G.sel >= curPieces().length - 1 || (curPieces()[curPieces().length - 1] === 'finish' && G.sel >= curPieces().length - 2);
+  const q = atEnd ? endPoint() : selectedPoint();
+  const p = q.clone().project(camera);
   const lowEdge = camera.aspect < 0.8 ? -0.2 : -0.35;
-  if (Math.abs(p.x) > 0.8 || p.y > 0.8 || p.y < lowEdge || p.z > 1) frameBuildCamera();
+  const margin = atEnd ? 0.6 : 0.8; // follow the end a bit earlier so it never drifts off screen
+  if (Math.abs(p.x) > margin || p.y > margin || p.y < lowEdge || p.z > 1) moveViewTo(q);
 }
 function afterEdit() {
   const pcs = curPieces(), n = pcs.length, lay = layout(pcs), fin = pcs[n - 1] === 'finish' || lay.closed;
@@ -285,6 +447,7 @@ function loadLevel(idx, mode) {
   if (mode === 'build') enterBuild(); else enterRace();
 }
 function enterBuild() {
+  V.goal = null;
   if (level().type === 'space') { G.levelIdx = LEVELS.indexOf(custom); }
   G.mode = 'build'; hideResult(); setTrackSceneVisible(true);
   rebuildTrack(); controls.enabled = true; world.grid.visible = true;
@@ -294,7 +457,10 @@ function enterBuild() {
 }
 function enterRace() {
   if (level().type === 'space') { enterSpace(); return; }
+  if (V.top) toggleTopView(false);
+  V.goal = null; controls.enableRotate = true;
   G.mode = 'race'; hideResult(); setTrackSceneVisible(true);
+  updateFog();
   controls.enabled = false; world.grid.visible = false;
   rebuildTrack(); showPanels(); restartRace();
 }
@@ -482,6 +648,7 @@ function stepRace() {
     stepCar(c, S, input);
   }
   const hits = resolveBumps(G.cars, S);
+  updateSlipstream(G.cars, S);
   if (hits.some(([i, j]) => i === 0 || j === 0) && G.car.bumpCd <= 0) { G.car.bumpCd = 0.5; }
 
   // player events (sounds, toasts, scoring)
@@ -594,6 +761,31 @@ function updateChaseCam(dt) {
   const v = Math.abs(G.car.v); camera.fov += ((55 + Math.min(18, v * 0.6)) - camera.fov) * Math.min(1, dt * 3); camera.updateProjectionMatrix();
 }
 
+// ---------- v5 slipstream visuals: streaks beside the player + a HUD tag ----------
+const slipLines = (() => {
+  const g = new THREE.Group(); g.visible = false;
+  const mat = new THREE.MeshBasicMaterial({ color: 0xbff6ff, transparent: true, opacity: 0.55, depthWrite: false });
+  for (const [x, y, len] of [[-0.62, 0.25, 2.2], [0.62, 0.25, 2.2], [-0.4, 0.62, 1.5], [0.4, 0.62, 1.5]]) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, len), mat); m.position.set(x, y, 0.6 + len / 2 - 0.8); g.add(m);
+  }
+  world.scene.add(g); return g;
+})();
+let slipShown = 0;
+function updateSlipVisual(dt) {
+  const c = G.car, on = G.mode === 'race' && c.mode === 'track' && (c.slip || 0) > 0.05 && !c.finished;
+  slipShown += ((on ? c.slip : 0) - slipShown) * Math.min(1, dt * 10);
+  slipLines.visible = slipShown > 0.05;
+  if (slipLines.visible) {
+    slipLines.position.copy(G.carMesh.position); slipLines.quaternion.copy(G.carMesh.quaternion);
+    const ph = (performance.now() / 90) % 1;
+    slipLines.children.forEach((m, i) => { m.position.z = 0.4 + ((ph + i * 0.25) % 1) * 1.6; });
+    slipLines.scale.setScalar(0.8 + 0.3 * slipShown);
+  }
+  const tag = $('slipTag');
+  tag.classList.toggle('hidden', !(on && G.race.state === 'go'));
+  tag.style.opacity = String(0.55 + 0.45 * slipShown);
+}
+
 // ---------- input ----------
 const keys = new Set();
 window.addEventListener('keydown', (e) => {
@@ -615,6 +807,11 @@ window.addEventListener('keydown', (e) => {
       selectPiece(selValid() ? Math.min(n - 1, Math.max(0, G.sel + d)) : (d > 0 ? 0 : n - 1));
     }
     if (k === 'enter') enterRace();
+    // v5 view shortcuts (WASD pans while held, see updateBuildView)
+    if (k === 'f') fitTrack();
+    if (k === 't') toggleTopView();
+    if (k === 'g') goToSelected();
+    if (['w', 'a', 's', 'd', '+', '=', '-', '_'].includes(k)) V.goal = null;
   }
   if (G.mode === 'space') {
     if (k === 'arrowleft' || k === 'a') space.adjust(3, 0);
@@ -705,13 +902,16 @@ function frame(now) {
     if (G.mode === 'race') {
       placeCarMesh(false); updateChaseCam(dt);
       $('time').textContent = G.race.time.toFixed(2);
+      updateSlipVisual(dt);
       $('spd').textContent = Math.round(Math.abs(G.car.mode === 'track' ? G.car.v : G.car.vel.length()) * 12);
       G.carMesh.userData.glow.visible = !!G.car._boosting;
       G.carMesh.userData.wheels.forEach((w) => (w.rotation.x -= G.car.v * dt / 0.17));
       G.rivals.forEach((r) => r.mesh.userData.wheels.forEach((w) => (w.rotation.x -= r.car.v * dt / 0.17)));
       if (G.race.state === 'ready') placeCarMesh(false);
     } else {
+      updateBuildView(dt);
       controls.update();
+      drawMinimap();
       if (G.hl) { const tt = now / 1000; G.hl.userData.mat.opacity = 0.55 + 0.25 * Math.sin(tt * 5); G.hl.userData.arrow.position.y = G.hl.userData.arrow.userData.baseY + 0.25 * Math.sin(tt * 4); G.hl.userData.arrow.rotation.y = tt * 2; }
     }
     renderer.render(world.scene, camera);

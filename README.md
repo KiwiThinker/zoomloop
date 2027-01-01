@@ -21,3 +21,11 @@ Original snap-track toy-car racing game (three.js, static site). Build orange tr
 - Run: `python3 -m http.server 8765` in this folder, open http://localhost:8765/
 - Code: `src/track.js` (pieces, grid snap, path), `src/physics.js` (car + orbit physics), `src/render.js` (scene, meshes, car), `src/space.js` (space level), `src/main.js` (modes, input, HUD), `src/audio.js` (synth sfx), `src/levels.js` (starter tracks)
 - Test: `node tools/playtest.mjs`, `node tools/edittest.mjs`, `node tools/v3test.mjs` (circuits, split/merge, figure-eight, pillars). They need the server on :8765 and playwright-core, and write screenshots to previews/
+
+## v5: fair passing, wider track, build-view navigation
+- AI motor top speed is capped at the player's (100%). An AI car just ahead of the player eases its pace by up to 7%.
+- **Slipstream**: a car close behind another gets up to +5% acceleration and top speed. Draft lines and a **SLIPSTREAM** tag show it for the player.
+- AI cars hold their line or give room when another car is passing them.
+- The road and the twin lanes are about 17% wider.
+- **Build view**: left-drag rotates; right-drag, Shift+drag or a two-finger drag pans; W A S D and ↑ ↓ pan; ← → still select pieces. Wheel or pinch (or + / −) zooms much further out. Buttons: **Fit track** (F), **Top view** (T), **Go to selected** (G). Tap the minimap to move the view there.
+- Test: `node tools/v5test.mjs`.

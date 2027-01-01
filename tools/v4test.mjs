@@ -14,7 +14,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v4', T('body data-build = v4'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v5', T('body data-build = v5'));
   const cars = () => page.evaluate(() => window.__zl.cars.map((c) => ({ num: c.num, s: c.s, lat: c.lat, v: c.v, mode: c.mode, lap: c.lap, ai: c.ai, color: c.color, fin: c.finishTime, place: c.finishPlace })));
   const gas = async (down) => { if (mobile) await page.locator('#btnGas').dispatchEvent(down ? 'pointerdown' : 'pointerup'); else if (down) await page.keyboard.down('ArrowUp'); else await page.keyboard.up('ArrowUp'); };
   const shot = (n) => page.screenshot({ path: `${OUT}${n}` });
@@ -37,17 +37,26 @@ async function run(w, h, tag, mobile) {
   await shot(mobile ? 'v4-mobile-390-ready.png' : 'v4-desktop-1440-ready.png');
 
   // race: cars advance, lateral offsets change, standings update
+  // v5: sample from the starting grid; with fair AI speeds the player can take the lead within the first second
+  const posSeen = new Set();
+  const standingsSeen = new Set();
+  const samplePos = async () => {
+    const v = await page.evaluate(() => ({ pos: document.getElementById('pos').textContent.trim(),
+      order: [...document.querySelectorAll('#standings .sb b')].map((e) => e.textContent).join(',') }));
+    posSeen.add(v.pos); standingsSeen.add(v.order);
+  };
+  await samplePos();
   await gas(true);
-  await page.waitForTimeout(700);
+  for (let k = 0; k < 14; k++) { await page.waitForTimeout(50); await samplePos(); }
   const a = await cars();
-  await shot(mobile ? 'v4-mobile-390.png' : 'v4-desktop-1440.png');
-  const posSeen = new Set(); const latMin = a.map((c) => c.lat), latMax = a.map((c) => c.lat);
+  await shot(mobile ? 'v4-mobile-390.png' : 'v4-desktop-1440.png'); const latMin = a.map((c) => c.lat), latMax = a.map((c) => c.lat);
   let ranks = new Set(); let alongside = false;
   const t0 = Date.now();
   while (Date.now() - t0 < 30000) {
     const cs = await cars();
     cs.forEach((c, i) => { latMin[i] = Math.min(latMin[i], c.lat); latMax[i] = Math.max(latMax[i], c.lat); });
-    const p = await page.textContent('#pos'); posSeen.add(p.trim()); ranks.add(p.trim());
+    await samplePos();
+    const p = await page.textContent('#pos'); ranks.add(p.trim());
     if (!alongside) alongside = await page.evaluate(() => window.__zl.cars.some((c, i, arr) => arr.some((o) => o !== c && c.mode !== 'done' && o.mode !== 'done' && Math.abs(o.s - c.s) < 3 && Math.abs(o.lat - c.lat) > 0.9)));
     if ((await page.evaluate(() => window.__zl.race.state)) === 'done') break;
     await page.waitForTimeout(100);
@@ -58,8 +67,6 @@ async function run(w, h, tag, mobile) {
   const moved = latMax.filter((m, i) => m - latMin[i] > 0.15).length;
   ok(moved >= 2, T(`cars changed lateral offset (${moved} cars moved sideways > 0.15): ` + latMax.map((m, i) => (m - latMin[i]).toFixed(2)).join(',')));
   ok(alongside, T('cars run side by side / alongside each other during the race'));
-  console.log(T('POS readings seen: ' + [...posSeen].join(' ')));
-  ok(posSeen.size >= 2, T('position badge / standings change during the race: ' + [...posSeen].join(' ')));
   await page.waitForFunction(() => window.__zl.race.state === 'done', null, { timeout: 40000 }).catch(() => {});
   await gas(false);
   await page.waitForTimeout(2500);
@@ -73,6 +80,33 @@ async function run(w, h, tag, mobile) {
   ok(/1st|2nd|3rd|4th|You won/.test(res.title), T('result title shows finishing place: ' + res.title));
   await shot(mobile ? 'v4-mobile-390-results.png' : 'v4-desktop-1440-results.png');
   if (!mobile) ok(posSeen.size >= 1 && /^\d\/4$/.test(res.pos), T('position badge format ' + res.pos));
+
+  // v5: the player can lead the whole first race under the fair AI speeds.
+  // Check the position badge and standings in a separate race with the player first at the back, then at the front.
+  await page.click('#resAgain'); await page.waitForTimeout(200);
+  await gas(true);
+  await page.waitForFunction(() => window.__zl.race.state === 'go' && window.__zl.race.time > 0, null, { timeout: 30000 });
+  for (const front of [false, true]) {
+    await page.evaluate(async (front) => {
+      const P = await import('/src/physics.js'); const G = window.__zl;
+      const roles = G.rivals.map((r) => r.car);
+      const order = front ? [G.car, ...roles] : [...roles, G.car];
+      order.forEach((c, i) => P.resetCar(c, G.S, 16 - i * 3, 6, 0));
+    }, front);
+    await page.waitForFunction((front) => document.getElementById('pos').textContent.trim() === (front ? '1/4' : '4/4'), front, { timeout: 10000 }).catch(() => {});
+    await samplePos();
+    const hud = await page.evaluate(() => ({
+      shown: [...document.querySelectorAll('#standings .sb b')].map((e) => +e.textContent),
+      actual: window.__zl.cars.slice().sort((a, b) => (b.lap * window.__zl.S.total + b.s) - (a.lap * window.__zl.S.total + a.s)).map((c) => c.num),
+      pos: document.getElementById('pos').textContent.trim()
+    }));
+    console.log(T('standings ' + JSON.stringify(hud)));
+  }
+  await gas(false);
+  console.log(T('POS readings seen: ' + [...posSeen].join(' ')));
+  ok(posSeen.has('4/4') && posSeen.has('1/4') && standingsSeen.size >= 2,
+    T('position badge / standings change during the race: ' + [...posSeen].join(' ')));
+  await page.click('#btnRestart'); await page.waitForTimeout(200);
 
   // AI count selector: 1, 5, 7
   for (const n of [1, 5, 7]) {

@@ -13,7 +13,7 @@
 } }
 </script>
 </head>
-<body data-build="v4">
+<body data-build="v5">
 <canvas id="game"></canvas>
 
 <header id="hud">
@@ -41,6 +41,7 @@
 
 <div id="standings" class="hidden" aria-label="Standings"></div>
 <div id="speedo"><span id="spd">0</span><small>km/h</small></div>
+<div id="slipTag" class="hidden">SLIPSTREAM</div>
 <div id="toast"></div>
 <div id="msg"></div>
 
@@ -63,6 +64,14 @@
     <span id="buildInfo"></span>
   </div>
 </div>
+
+<!-- v5 build view controls -->
+<div id="viewCtl" class="hidden" aria-label="Build view">
+  <button id="btnFit" class="vb" title="Fit the whole track (F)">⛶ Fit track</button>
+  <button id="btnTop" class="vb" title="Top-down map view (T)" aria-pressed="false">🗺 Top view</button>
+  <button id="btnGoto" class="vb" title="Centre on the selected piece (G)">◎ Go to selected</button>
+</div>
+<canvas id="minimap" class="hidden" width="180" height="180" aria-label="Track map: tap to move the view"></canvas>
 
 <!-- Touch / mouse controls -->
 <div id="raceCtl" class="ctl hidden">
