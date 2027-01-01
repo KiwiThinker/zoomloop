@@ -844,13 +844,17 @@ function setupGrid() {
   syncRivals();
   const n = G.cars.length, S = G.S;
   const trunk = S.isFork ? S.trunk : S;
-  const maxGridS = Math.max(0.6, trunk.total - 1.2);
-  const spacing = Math.min(2.3, maxGridS / Math.max(1, Math.ceil(n / 2)));
+  // Keep v5 spacing on single roads; compress only when a fork starts too close to the start.
+  const rows = Math.max(1, Math.ceil(n / 2) - 1);
+  const maxGridS = S.isFork ? Math.max(0.6, trunk.total - 1.2) : Infinity;
+  const spacing = S.isFork ? Math.min(2.3, Math.max(0, maxGridS - 0.6) / Math.max(1, rows)) : 2.3;
+  G.raceNo = (G.raceNo || 0) + 1;
   const slot = (k) => ({ row: Math.floor(k / 2), col: k % 2 === 0 ? -0.62 : 0.62 });
   G.cars.forEach((car, i) => {
     const k = i === 0 ? n - 1 : i - 1;
     const { row, col } = slot(k);
     car.lap = 0; car.wantLane = 1; car.laneManual = false; car.pace = 1; car.splitCount = 0; car.aiSplitFor = -1; car.passT = 0;
+    car.aiRace = G.raceNo;
     car.gridS = Math.min(maxGridS, 0.6 + row * spacing); car.gridLat = col;
     resetCar(car, S, car.gridS, 0, col, 'trunk');
   });

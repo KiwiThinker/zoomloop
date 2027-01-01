@@ -267,11 +267,13 @@ export function buildTrackMesh(S) {
     nose.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(sd, t.clone().negate(), up));
     nose.scale.set(1, 1, 0.25); group.add(nose);
 
-    addBranchSign(group, p, t, '⋎ SPLIT', '#2a9df4');
+    // Keep sign poles beside the road, outside the driving surface.
+    const outer = LANE + TRACK_W / 2 + 0.65;
+    addBranchSign(group, new THREE.Vector3(st.x, BASE_Y + st.level * STEP_H, st.z).addScaledVector(sd, -(TRACK_W / 2 + 0.65)), t, '⋎ SPLIT', '#2a9df4');
 
-    // Small branch labels just after the split on Left & Right
-    const pL = new THREE.Vector3(st.x + dx * (CELL + 0.6) - sx * LANE, BASE_Y + st.level * STEP_H, st.z + dz * (CELL + 0.6) - sz * LANE);
-    const pR = new THREE.Vector3(st.x + dx * (CELL + 0.6) + sx * LANE, BASE_Y + st.level * STEP_H, st.z + dz * (CELL + 0.6) + sz * LANE);
+    // Small branch labels just after the split, outside Left & Right
+    const pL = new THREE.Vector3(st.x + dx * (CELL + 0.6) - sx * outer, BASE_Y + st.level * STEP_H, st.z + dz * (CELL + 0.6) - sz * outer);
+    const pR = new THREE.Vector3(st.x + dx * (CELL + 0.6) + sx * outer, BASE_Y + st.level * STEP_H, st.z + dz * (CELL + 0.6) + sz * outer);
     addBranchSign(group, pL, t, '◀ LEFT', '#0ea5e9');
     addBranchSign(group, pR, t, 'RIGHT ▶', '#f97316');
   }
@@ -287,7 +289,7 @@ export function buildTrackMesh(S) {
     nose.position.copy(p).addScaledVector(up, 0.14);
     nose.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(sd, t, up));
     nose.scale.set(1, 1, 0.25); group.add(nose);
-    addBranchSign(group, m.endPos, t, '⋏ MERGE', '#9b4dff');
+    addBranchSign(group, m.endPos.clone().addScaledVector(sd, -(TRACK_W / 2 + 0.65)), t, '⋏ MERGE', '#9b4dff');
   }
 
   group.userData.pillars = pillars;

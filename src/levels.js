@@ -11,8 +11,8 @@ export const LEVELS = [
       v: 6,
       main: ['start', 'straight', 'booster', 'split'],
       fork: {
-        left:  ['curveL', 'straight', 'curveR', 'booster', 'loop', 'straight'],
-        right: ['curveR', 'straight', 'curveL', 'rampUp', 'booster', 'jump', 'rampDown'],
+        left:  ['curveL', 'straight', 'curveR', 'booster', 'loop', 'booster', 'booster'],
+        right: ['curveR', 'straight', 'curveL', 'rampUp', 'booster', 'jump', 'rampDown', 'straight', 'straight'],
         merged: true,
         after: ['merge', 'booster', 'straight', 'finish'],
       },
@@ -22,8 +22,8 @@ export const LEVELS = [
       v: 6,
       main: ['start', 'booster', 'straight', 'split'],
       fork: {
-        left:  ['curveL', 'straight', 'curveR', 'booster', 'loop', 'straight', 'finish'],
-        right: ['curveR', 'straight', 'curveL', 'booster', 'jump', 'straight', 'straight', 'finish'],
+        left:  ['curveL', 'straight', 'curveR', 'booster', 'loop', 'booster', 'finish'],
+        right: ['curveR', 'straight', 'curveL', 'rampUp', 'booster', 'jump', 'rampDown', 'straight', 'straight', 'finish'],
         merged: false,
         after: [],
       },
