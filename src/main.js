@@ -1063,7 +1063,7 @@ function chaseTarget() {
   const upH = portrait ? 5.4 : 4.1;
   const p = G.car.mode === 'crash' ? G.car.pos : G.carMesh.position;
   const right = new THREE.Vector3().crossVectors(G.camHead, _up).normalize();
-  const lat = G.camLatOff * (portrait ? 0.78 : 1.0);
+  const lat = G.camLatOff * (portrait ? 0.85 : 1.0);
   const normalPos = p.clone()
     .addScaledVector(G.camHead, -back)
     .addScaledVector(right, lat)
@@ -1129,7 +1129,7 @@ function updateChaseCam(dt) {
     const seg = segPath(G.S, G.car.seg);
     const i = Math.min(seg.n - 1, Math.max(0, Math.floor(G.car.s / seg.ds)));
     const kS = seg.kSide[i] || 0;
-    targetLat = Math.max(-1.0, Math.min(1.05, 0.85 - kS * 1.4));
+    targetLat = Math.max(0.78, Math.min(1.0, 0.9 - kS * 0.5));
   }
   G.camLatOff += (targetLat - G.camLatOff) * Math.min(1, dt * 2.5);
 
@@ -1144,7 +1144,8 @@ function updateChaseCam(dt) {
 
   const c = chaseTarget(), k = 1 - Math.exp(-dt * 4.5);
   const step = c.pos.clone().sub(camera.position).multiplyScalar(k);
-  const maxStep = 22 * dt; // smooth speed cap even under low-FPS software rendering
+  const carSpeed = Math.max(Math.abs(G.car.v), G.car.mode === 'track' ? 0 : G.car.vel.length());
+  const maxStep = (carSpeed + 16) * dt; // keep up with boosted cars while smoothing camera transitions
   if (step.length() > maxStep) step.setLength(maxStep);
   camera.position.add(step);
   enforceCameraClearance(camera.position);
