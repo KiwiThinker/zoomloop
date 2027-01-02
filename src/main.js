@@ -1,11 +1,11 @@
-// ZoomLoop v6 – boot, game modes (build / race / space), diverging forks, chase/loop camera, input, HUD.
+// ZoomLoop v7 – boot, game modes (build / race / space), diverging forks, chase/loop camera, input, HUD.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
   PIECES, PALETTE, validate, buildPath, layout, partnerOf, LANE, BASE_Y, STEP_H,
   normalizeTrack, serializeTrack, gapInfo, segPath, trackProgress,
 } from './track.js';
-import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad, updateSlipstream } from './physics.js';
+import { DT, makeCar, resetCar, stepCar, resolveBumps, placeOnRoad, updateSlipstream, trackAfterburnerPieces, fireAfterburner, AB_PIECES } from './physics.js';
 import { AI_ROSTER, aiDrive } from './ai.js';
 import {
   makeRenderer, makeWorld, buildTrackMesh, buildGhost, buildHighlight, buildBranchHighlight,
@@ -13,7 +13,7 @@ import {
 } from './render.js';
 import { SpaceLevel } from './space.js';
 import { LEVELS } from './levels.js';
-import { sfx, unlockAudio } from './audio.js';
+import { sfx, unlockAudio, whoosh } from './audio.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -104,6 +104,9 @@ function bestKey() {
   const L = level();
   return L.id === 'custom' ? 'custom:' + JSON.stringify(serializeTrack(L.pieces)) : L.id;
 }
+// v7: the HUD timer stops at the player's finish and keeps showing the final time (the race clock itself keeps
+// running so AI finish times and the results delay stay correct).
+function raceClock() { const R = G.race; return R.state === 'done' && R.playerFinishT != null ? R.playerFinishT : R.time; }
 function fmt(t) { return t == null ? '–' : t.toFixed(2) + 's'; }
 let toastTimer = 0;
 function toast(txt, err) { const el = $('toast'); el.textContent = txt; el.classList.toggle('err', !!err); el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), err ? 1800 : 900); }
@@ -117,7 +120,7 @@ function hud() {
   $('btnRace').classList.toggle('on', G.mode === 'race' || G.mode === 'space');
 }
 const KEYS = {
-  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split route)<br><b>R</b> restart &nbsp; <b>B</b> build',
+  race: '<b>↑ / W</b> gas &nbsp; <b>↓ / S</b> brake &nbsp; <b>← → / A D</b> steer (picks ⋎ split route)<br><b>Shift / B</b> or <b>🔥 BOOST</b> afterburner (recharges every 5 pieces)<br><b>R</b> restart &nbsp; <b>🔧 Build</b> button to build',
   build: '<b>Tap a piece</b> to select &nbsp; <b>1–9</b> add/replace &nbsp; <b>Y</b> split &nbsp; <b>[ ]</b> left/right route &nbsp; <b>M</b> auto-join merge<br><b>Del</b> delete &nbsp; <b>Z</b> undo &nbsp; <b>Q</b> insert/replace &nbsp; <b>← →</b> select &nbsp; <b>Esc</b> deselect &nbsp; <b>Enter</b> test<br><b>Drag</b> rotate &nbsp; <b>Right-drag / Shift+drag</b> pan &nbsp; <b>Wheel</b> zoom &nbsp; <b>W A S D</b> pan &nbsp; <b>F</b> fit &nbsp; <b>T</b> top view &nbsp; <b>G</b> go to selected',
   space: '<b>← →</b> launch angle &nbsp; <b>↑ ↓</b> power<br><b>Space</b> launch / boost &nbsp; <b>R</b> retry',
 };
@@ -758,6 +761,7 @@ function restartRace() {
   const R = G.race; Object.assign(R, { state: 'ready', time: 0, loops: 0, jumps: 0, boosts: 0, respawns: 0, finishCount: 0, resultsShown: false, playerFinishT: null });
   G.laneManual = false; G.loopCamBlend = 0; G.activeLoopInfo = null; G.camLatOff = 0.85;
   setupGrid(); placeCarMesh(true); snapCam();
+  Object.assign(G.car, { abT: 0, abPieces: AB_PIECES, abKey: null, abUses: 0 }); G.abReq = false;
   const t = curTrack(), lay = layout(t), fin = isTrackComplete(t, lay);
   const split = G.S.hasSplit ? ' At ⋎ splits steer ← → to pick your route!' : '';
   const rivals = ` ${G.aiCount} AI rival${G.aiCount > 1 ? 's' : ''}: steer ← → to pass.`;
@@ -944,6 +948,9 @@ function stepRace() {
     if (c.finished && c.mode === 'track') input = { gas: 0, brake: c.v > 0.5 ? 1 : 0, steer: 0 };
     stepCar(c, S, input);
   }
+  // v7 afterburner (player only)
+  if (G.abReq) { G.abReq = false; if (racing && fireAfterburner(car)) { toast('AFTERBURNER!'); whoosh(); } }
+  if (racing) trackAfterburnerPieces(car, S);
   const hits = resolveBumps(G.cars, S);
   updateSlipstream(G.cars, S);
   if (hits.some(([i, j]) => i === 0 || j === 0) && G.car.bumpCd <= 0) { G.car.bumpCd = 0.5; }
@@ -1199,7 +1206,9 @@ window.addEventListener('keydown', (e) => {
   if (k === 'r' && G.mode !== 'build') restart();
   if (G.mode === 'race' && (k === 'arrowleft' || k === 'a')) chooseLane(-1);
   if (G.mode === 'race' && (k === 'arrowright' || k === 'd')) chooseLane(1);
-  if (k === 'b' && G.mode !== 'build') enterBuild();
+  if (k === 'b' && G.mode === 'space') enterBuild();
+  // v7: B (or Shift) fires the afterburner during a race
+  if ((k === 'b' || k === 'shift') && G.mode === 'race' && !e.repeat) G.abReq = true;
   if (G.mode === 'build') {
     if (KEY_PIECE[k]) addPiece(KEY_PIECE[k]);
     if (k === '[') setActiveRoute('left');
@@ -1239,6 +1248,7 @@ function hold(btn, name) {
   btn.addEventListener('pointerleave', off); btn.addEventListener('pointercancel', off);
 }
 hold($('btnGas'), 'gas'); hold($('btnBrake'), 'brake');
+$('btnBoost').addEventListener('pointerdown', (e) => { e.preventDefault(); unlockAudio(); if (G.mode === 'race') G.abReq = true; });
 function chooseLane(side) {
   G.car.wantLane = side; G.car.laneManual = true; G.laneManual = true; updateLaneUI();
   if (G.car.laneLocked && G.car.laneSide !== side) toast('Route set for the next split');
@@ -1280,6 +1290,28 @@ function spaceEvent(ev) {
   hud();
 }
 
+// ---------- v7 afterburner HUD + exhaust flame ----------
+function updateBoostHud() {
+  const c = G.car, m = $('boostMeter'), b = $('btnBoost');
+  const burning = c.abT > 0;
+  const ready = !burning && c.abPieces >= AB_PIECES && !c.finished && G.race.state !== 'done';
+  const frac = burning ? c.abT / 1.5 : Math.min(1, c.abPieces / AB_PIECES);
+  const fill = $('boostFill');
+  fill.style.width = (frac * 100).toFixed(0) + '%';
+  m.classList.toggle('ready', ready);
+  m.classList.toggle('burning', burning);
+  $('boostLbl').textContent = burning ? 'BURN' : ready ? 'READY' : `${Math.min(AB_PIECES, c.abPieces)}/${AB_PIECES}`;
+  if (b) { b.classList.toggle('ready', ready); b.classList.toggle('burning', burning); b.disabled = !ready; }
+  const fl = G.carMesh.userData.flame;
+  if (fl) {
+    fl.visible = burning && G.mode === 'race';
+    if (fl.visible) {
+      const t = performance.now() / 1000, f = 0.85 + 0.25 * Math.sin(t * 47) + 0.1 * Math.sin(t * 83);
+      fl.scale.set(1, 1, 1); fl.children.forEach((p) => p.scale.set(1, 1, f * (0.75 + 0.25 * c.abT / 1.5)));
+    }
+  }
+}
+
 // ---------- main loop ----------
 function resize() {
   const w = window.innerWidth, h = window.innerHeight;
@@ -1307,7 +1339,8 @@ function frame(now) {
   } else {
     if (G.mode === 'race') {
       placeCarMesh(false); updateChaseCam(dt);
-      $('time').textContent = G.race.time.toFixed(2);
+      $('time').textContent = raceClock().toFixed(2);
+      updateBoostHud();
       updateSlipVisual(dt);
       $('spd').textContent = Math.round(Math.abs(G.car.mode === 'track' ? G.car.v : G.car.vel.length()) * 12);
       G.carMesh.userData.glow.visible = !!G.car._boosting;

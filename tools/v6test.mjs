@@ -35,7 +35,7 @@ const pal = async (page, t) => {
   const { ctx, page, tag } = await open(1440, 900, false);
   const T = (m) => '[' + tag + '] ' + m;
 
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v7', T('body data-build = v7'));
 
   // --- 1. Legacy v3-v5 saved custom track migration (both open & closed circuit) ---
   const legacyOpen = ['start', 'straight', 'split', 'straight', 'booster', 'merge', 'straight', 'finish'];

@@ -14,7 +14,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v7', T('body data-build = v7'));
   const cars = () => page.evaluate(() => window.__zl.cars.map((c) => ({ num: c.num, s: c.s, lat: c.lat, v: c.v, mode: c.mode, lap: c.lap, ai: c.ai, color: c.color, fin: c.finishTime, place: c.finishPlace })));
   const gas = async (down) => { if (mobile) await page.locator('#btnGas').dispatchEvent(down ? 'pointerdown' : 'pointerup'); else if (down) await page.keyboard.down('ArrowUp'); else await page.keyboard.up('ArrowUp'); };
   const shot = (n) => page.screenshot({ path: `${OUT}${n}` });

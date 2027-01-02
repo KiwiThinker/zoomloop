@@ -12,7 +12,7 @@ async function run(w, h, tag, mobile) {
   await page.goto('http://localhost:8765/index.html'); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   await page.evaluate(() => localStorage.clear()); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));
   const T = (m) => `[${tag}] ${m}`;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v7', T('body data-build = v7'));
   const pcs = () => page.evaluate(() => window.__zl.S.types.join(','));
   const sel = () => page.evaluate(() => window.__zl.sel);
   const lvl = () => page.evaluate(() => document.getElementById('levelSel').selectedOptions[0].textContent);

@@ -33,7 +33,7 @@ const setCustom = (page, pcs) => page.evaluate((p) => { localStorage.setItem('zo
 {
   const { ctx, page, tag } = await open(1440, 900, false);
   const T = (m) => '[' + tag + '] ' + m;
-  ok(await page.evaluate(() => document.body.dataset.build) === 'v6', T('body data-build = v6'));
+  ok(await page.evaluate(() => document.body.dataset.build) === 'v7', T('body data-build = v7'));
 
   const straight = ['start', ...Array(40).fill('straight'), 'finish'];
   await setCustom(page, straight); await page.reload(); await page.waitForFunction(() => window.__zl && !document.getElementById('loading'));

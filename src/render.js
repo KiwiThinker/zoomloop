@@ -401,6 +401,21 @@ export function buildCar(color = 0xe8202a) {
   const glow = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.8, 10), new THREE.MeshBasicMaterial({ color: 0x5ff7ff, transparent: true, opacity: 0.85 }));
   glow.rotation.x = -Math.PI / 2; glow.position.set(0, 0.32, 1.15); glow.visible = false; car.add(glow);
   car.userData.glow = glow;
+  // v7 afterburner: twin exhaust plumes from the back corners, streaming backwards (+z) and angled down toward the
+  // road so the chase camera (behind and above) sees their length. They sit either side of the cyan booster-pad glow.
+  const flame = new THREE.Group();
+  const mk = (r, h, color, op) => { const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, 10), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: op })); m.rotation.x = -Math.PI / 2; return m; };
+  for (const sx of [-0.3, 0.3]) {
+    const plume = new THREE.Group();
+    const outer = mk(0.2, 1.9, 0xff3b00, 1), inner = mk(0.1, 1.25, 0xffb020, 1), core = mk(0.045, 0.5, 0xfff4b0, 1);
+    outer.position.z = 0.95; inner.position.z = 0.65; core.position.z = 0.3;
+    plume.add(outer, inner, core);
+    plume.rotation.x = 0.5; // tilt the tail down so it is seen side-on from the chase camera
+    plume.position.set(sx, 0, 0);
+    flame.add(plume);
+  }
+  flame.position.set(0, 0.36, 0.72); flame.visible = false; car.add(flame);
+  car.userData.flame = flame;
   return car;
 }
 

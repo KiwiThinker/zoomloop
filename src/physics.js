@@ -4,6 +4,11 @@ import * as THREE from 'three';
 import { sampleAt, wrapS, segPath, TRACK_W, LANE } from './track.js';
 
 export const DT = 1 / 120;
+// v7 afterburner (player only): 1.5 s burst, +30% motor top speed, strong kick, recharges after 5 pieces.
+export const AB_TIME = 1.5;
+export const AB_TOP = 1.3;
+export const AB_KICK = 26;
+export const AB_PIECES = 5;
 export const G_TRACK = 16;          // toy-scale gravity on tracks
 const MOTOR = 10, VMAX_MOTOR = 12.5, BRAKE = 22, ROLL = 0.2, DRAG = 0.003;
 const BOOST = 45, VMAX_BOOST = 26, GRIP = 6; // GRIP: little bit of toy "magnet" downforce on normal pieces
@@ -22,7 +27,9 @@ export function makeCar() {
     kUp: 0, inLoop: false,
     // v4/v5
     lat: 0, latV: 0, rel: 0, pace: 1, idx: 0, ai: false, finished: false, finishTime: null, finishPlace: 0,
-    airLat: 0, bumpCd: 0, gridS: 0, gridLat: 0, slip: 0 };
+    airLat: 0, bumpCd: 0, gridS: 0, gridLat: 0, slip: 0,
+    // v7 afterburner
+    abT: 0, abPieces: AB_PIECES, abKey: null, abUses: 0 };
 }
 
 // Sideways centre of the road the car is on (0 on v6 fork segments and single roads; legacy lane blend only when lane > 0).
@@ -49,6 +56,7 @@ export function resetCar(car, S, s = 0, v = 0, lat = 0, segName = 'trunk') {
   car.mode = 'track'; car.seg = S.isFork ? segName : 'trunk';
   car.s = s; car.v = v; car.air = 0; car.crashT = 0; car.events.length = 0; car.offEnd = false; car.finished = false;
   car.finishTime = null; car.finishPlace = 0; car.bumpCd = 0;
+  car.abT = 0; car.abKey = null; // v7: respawn keeps the recharge progress, ends any burn
   const seg = segPath(S, car.seg);
   car.s = wrapS(seg, s);
   const q = sampleAt(seg, car.s);
@@ -98,11 +106,20 @@ export function stepCar(car, S, input) {
     const topPace = car.ai ? Math.min(1, pace) : pace;
     let a = -G_TRACK * q.t.y - ROLL * car.v - DRAG * car.v * Math.abs(car.v);
     if (car.finished) { input = { gas: 0, brake: car.v > 0.5 ? 1 : 0, steer: 0 }; }
-    if (input.gas && car.v < VMAX_MOTOR * topPace * slip) a += MOTOR * pace * slip * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0);
+    // v7 afterburner: while burning, the motor's top speed rises by 30% (slipstream still adds its own bonus on top)
+    const ab = !car.ai && car.abT > 0 && !car.finished;
+    if (car.abT > 0) car.abT = Math.max(0, car.abT - DT);
+    const abTop = ab ? AB_TOP : 1;
+    if (input.gas && car.v < VMAX_MOTOR * topPace * slip * abTop) a += MOTOR * pace * slip * input.gas * Math.max(0, 1 - 1.3 * Math.abs(q.t.y)) * (q.u.y > 0.3 ? 1 : 0);
+    // strong kick while below the afterburner top speed (never slows a car that is already faster, e.g. off a booster pad)
+    if (ab && car.v < VMAX_MOTOR * slip * AB_TOP) a += AB_KICK * (0.55 + 0.45 * Math.max(0, 1 - Math.max(0, car.v) / (VMAX_MOTOR * slip * AB_TOP)));
     if (input.brake) a -= Math.sign(car.v || 1) * BRAKE * input.brake;
     if (seg.boost[i] && car.v < VMAX_BOOST) { a += BOOST; if (!car._boosting) car.events.push('boost'); car._boosting = true; }
     else car._boosting = false;
+    const vBefore = car.v;
     car.v += a * DT;
+    // v7: the afterburner kick never pushes past its own top speed (a faster car keeps its speed and coasts down)
+    if (ab) { const cap = VMAX_MOTOR * slip * AB_TOP; if (vBefore <= cap && car.v > cap) car.v = cap; }
     const lf = car.lat ? Math.min(2, Math.max(0.45, 1 - seg.kSide[i] * car.lat)) : 1;
     car.s += car.v * DT / lf;
 
@@ -366,4 +383,39 @@ export function predict(bodies, st0, steps) {
     if (Math.hypot(st.x, st.y) > 120) break;
   }
   return pts;
+}
+
+// v7 afterburner recharge: count track pieces the player has actually driven through along its own route.
+// Only forward moves count; respawns backwards just resync the reference.
+export function trackAfterburnerPieces(car, S) {
+  if (car.ai) return 0;
+  const seg = segPath(S, car.seg);
+  const key = { seg: car.seg, piece: car.lastPiece, lap: car.lap };
+  const prev = car.abKey;
+  car.abKey = key;
+  if (!prev || car.finished) return 0;
+  let gained = 0;
+  if (prev.seg !== key.seg) {
+    if (key.seg === 'left' || key.seg === 'right') {
+      // trunk -> branch: branch piece 0 is the second half of the Split piece already counted, route pieces start at 1
+      gained = Math.max(0, key.piece);
+    } else {
+      // branch -> merge/after, or branch -> trunk on a closed fork circuit: a new piece is entered
+      gained = 1 + Math.max(0, key.piece);
+    }
+  } else if (key.lap > prev.lap) {
+    gained = Math.max(1, (seg.types.length - prev.piece) + key.piece);
+  } else if (key.piece > prev.piece) {
+    gained = key.piece - prev.piece;
+  }
+  if (gained > 0 && car.abPieces < AB_PIECES) car.abPieces = Math.min(AB_PIECES, car.abPieces + gained);
+  return gained;
+}
+
+// Try to fire the afterburner. Returns true if it fired.
+export function fireAfterburner(car) {
+  if (car.ai || car.finished || car.abT > 0 || car.abPieces < AB_PIECES) return false;
+  if (car.mode !== 'track' && car.mode !== 'air') return false;
+  car.abT = AB_TIME; car.abPieces = 0; car.abUses++;
+  return true;
 }

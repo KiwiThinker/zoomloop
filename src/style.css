@@ -177,3 +177,27 @@ kbd { font-size: 0.7em; background: rgba(0,0,0,.15); padding: 1px 5px; border-ra
   #keys { max-width: 340px; line-height: 1.45; }
   #msg { max-width: 520px; }
 }
+
+/* v7: afterburner meter next to the speed, exhaust flame state, mobile BOOST button */
+#speedo { display: flex; align-items: center; gap: 10px; }
+#boostMeter { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 58px; }
+#boostMeter .bmbar { width: 58px; height: 10px; border-radius: 999px; background: rgba(255,255,255,.18); overflow: hidden; border: 1px solid rgba(255,255,255,.35); }
+#boostFill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff9a1f, #ffd23f); transition: width .12s linear; }
+#boostMeter small { font-size: 10px; letter-spacing: 1px; color: #cfd6ff; margin: 0; }
+#boostMeter.ready .bmbar { box-shadow: 0 0 10px 2px rgba(255,170,40,.9); animation: abpulse 0.9s ease-in-out infinite; }
+#boostMeter.ready small { color: #ffd23f; }
+#boostMeter.burning #boostFill { background: linear-gradient(90deg, #ff3d00, #ffb300); }
+#boostMeter.burning small { color: #ff8a3d; }
+@keyframes abpulse { 0%, 100% { box-shadow: 0 0 6px 1px rgba(255,170,40,.6); } 50% { box-shadow: 0 0 14px 4px rgba(255,200,60,1); } }
+.boostbtn { position: absolute; right: 6px; bottom: 134px; pointer-events: auto; width: 84px; height: 84px; border-radius: 50%; background: #ff8a1f; color: #fff; font-size: 30px; font-weight: 900; box-shadow: 0 5px 0 #b34700; display: flex; flex-direction: column; align-items: center; justify-content: center; opacity: .55; }
+.boostbtn small { font-size: 11px; }
+.boostbtn.ready { opacity: 1; animation: abpulse 0.9s ease-in-out infinite; }
+.boostbtn.burning { opacity: 1; background: #ff3d00; }
+.boostbtn:active { transform: translateY(3px); }
+@media (max-width: 700px) {
+  #speedo { gap: 8px; padding: 5px 10px; }
+  #boostMeter { min-width: 48px; }
+  #boostMeter .bmbar { width: 48px; height: 9px; }
+  #boostMeter small { font-size: 9px; }
+  .boostbtn { right: 10px; bottom: 128px; width: 72px; height: 72px; font-size: 26px; }
+}

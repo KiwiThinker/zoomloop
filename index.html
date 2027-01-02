@@ -13,7 +13,7 @@
 } }
 </script>
 </head>
-<body data-build="v6">
+<body data-build="v7">
 <canvas id="game"></canvas>
 
 <header id="hud">
@@ -40,7 +40,7 @@
 </header>
 
 <div id="standings" class="hidden" aria-label="Standings"></div>
-<div id="speedo"><span id="spd">0</span><small>km/h</small></div>
+<div id="speedo"><div id="boostMeter" aria-label="Afterburner"><div class="bmbar"><div id="boostFill"></div></div><small id="boostLbl">READY</small></div><span class="spdwrap"><span id="spd">0</span><small>km/h</small></span></div>
 <div id="slipTag" class="hidden">SLIPSTREAM</div>
 <div id="splitArrow" class="hidden"></div>
 <div id="toast"></div>
@@ -90,6 +90,7 @@
     <button id="btnLaneL" class="lane">◀<small>Steer left</small></button>
     <button id="btnLaneR" class="lane">▶<small>Steer right</small></button>
   </div>
+  <button id="btnBoost" class="boostbtn" aria-label="Afterburner boost">🔥<small>BOOST</small></button>
   <button id="btnGas" class="big gas">▶<small>Gas</small></button>
 </div>
 <div id="spaceCtl" class="ctl hidden">

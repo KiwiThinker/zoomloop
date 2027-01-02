@@ -24,3 +24,21 @@ export function sfx(name) {
     o.connect(g).connect(ctx.destination); o.start(t); o.stop(t + d + 0.02); t += d * 0.8;
   }
 }
+
+// v7 afterburner whoosh: a short filtered noise burst with a falling band-pass sweep.
+export function whoosh() {
+  if (!ctx) return;
+  const t = ctx.currentTime, dur = 0.55;
+  const n = Math.floor(ctx.sampleRate * dur), buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 0.9;
+  bp.frequency.setValueAtTime(1800, t); bp.frequency.exponentialRampToValueAtTime(320, t + dur);
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.28, t + 0.05); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(bp).connect(g).connect(ctx.destination); src.start(t); src.stop(t + dur + 0.02);
+  const o = ctx.createOscillator(), og = ctx.createGain();
+  o.type = 'sawtooth'; o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(420, t + 0.18); o.frequency.exponentialRampToValueAtTime(160, t + dur);
+  og.gain.setValueAtTime(0.0001, t); og.gain.exponentialRampToValueAtTime(0.07, t + 0.04); og.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(og).connect(ctx.destination); o.start(t); o.stop(t + dur + 0.02);
+}
