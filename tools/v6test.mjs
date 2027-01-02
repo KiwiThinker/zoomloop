@@ -250,22 +250,32 @@ const pal = async (page, t) => {
   // Straight screenshot
   await page.screenshot({ path: OUT + 'v6-desktop-1440-chase-straight.png' });
 
-  // Drive through Sunny Loop's loop, recording camera positions per frame + taking mid-loop screenshot
+  // Drive through Sunny Loop's loop, recording camera positions per rendered frame + taking mid-loop screenshot
   await page.evaluate(() => {
     const G = window.__zl;
-    G._camPts = []; G._loopBlendMax = 0; G._minCamClear = 999;
-    G._camHook = setInterval(() => {
-      if (G.mode !== 'race' || !G.S) return;
-      const p = G.camera.position.clone();
-      G._camPts.push([p.x, p.y, p.z]);
-      G._loopBlendMax = Math.max(G._loopBlendMax, G.loopCamBlend || 0);
-      for (const seg of (G.S.allSegments || [G.S])) {
-        for (let i = 0; i < seg.n; i += 4) {
-          const d = p.distanceTo(seg.pos[i]);
-          if (d < G._minCamClear) G._minCamClear = d;
+    G._camPts = []; G._camTimes = []; G._camSpeeds = []; G._loopBlendMax = 0; G._minCamClear = 999;
+    // Sample rendered frames, not a wall-clock timer: software rendering can take several hundred ms per frame.
+    let first = true;
+    const orig = window.requestAnimationFrame.bind(window);
+    G._camHook = true;
+    const record = (t) => {
+      if (!G._camHook) return;
+      if (G.mode === 'race' && G.S) {
+        const p = G.camera.position;
+        G._camPts.push([p.x, p.y, p.z]);
+        G._camTimes.push(t);
+        G._camSpeeds.push(Math.max(Math.abs(G.car.v), G.car.mode === 'track' ? 0 : G.car.vel.length()));
+        G._loopBlendMax = Math.max(G._loopBlendMax, G.loopCamBlend || 0);
+        for (const seg of (G.S.allSegments || [G.S])) {
+          for (let i = 0; i < seg.n; i += 4) {
+            const d = p.distanceTo(seg.pos[i]);
+            if (d < G._minCamClear) G._minCamClear = d;
+          }
         }
       }
-    }, 30);
+      orig(record);
+    };
+    orig(record);
   });
   await page.keyboard.down('ArrowUp');
   // Wait until car is inside the loop for the mid-loop screenshot
@@ -276,18 +286,23 @@ const pal = async (page, t) => {
   await page.keyboard.up('ArrowUp');
   const camCheck = await page.evaluate(() => {
     const G = window.__zl;
-    clearInterval(G._camHook);
-    let maxStep = 0;
+    G._camHook = false;
+    let maxStep = 0, maxCamSpeed = 0, maxExcess = -999;
     for (let i = 1; i < G._camPts.length; i++) {
       const a = G._camPts[i - 1], b = G._camPts[i];
       const d = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-      if (d > maxStep) maxStep = d;
+      const dt = Math.min(0.1, (G._camTimes[i] - G._camTimes[i - 1]) / 1000);
+      const v = Math.max(G._camSpeeds[i - 1], G._camSpeeds[i]);
+      maxStep = Math.max(maxStep, d);
+      if (dt > 0) maxCamSpeed = Math.max(maxCamSpeed, d / dt);
+      maxExcess = Math.max(maxExcess, d - (v + 20) * dt);
     }
-    return { samples: G._camPts.length, loopBlendMax: G._loopBlendMax, minCamClear: G._minCamClear, maxStep };
+    return { samples: G._camPts.length, loopBlendMax: G._loopBlendMax, minCamClear: G._minCamClear, maxStep, maxCamSpeed, maxExcess };
   });
   ok(camCheck.loopBlendMax > 0.4, T('loop profile camera activated during loop (max blend=' + camCheck.loopBlendMax.toFixed(2) + ')'));
   ok(camCheck.minCamClear >= 1.2, T('camera stayed outside track geometry (min clearance=' + camCheck.minCamClear.toFixed(2) + ')'));
-  ok(camCheck.maxStep < 3.5, T('camera motion stayed smooth with no snapping (max frame step=' + camCheck.maxStep.toFixed(2) + ')'));
+  ok(camCheck.samples > 10 && camCheck.maxStep < 4.5 && camCheck.maxExcess < 0.3,
+    T('camera motion stayed smooth with no snapping (max frame step=' + camCheck.maxStep.toFixed(2) + ', max camera speed=' + camCheck.maxCamSpeed.toFixed(1) + '/s)'));
 
   // --- 7. Loop NO-CLIPPING geometric verification on BOTH single road (Sunny Loop) AND fork route (Fork & Fury) ---
   const clipCheck = await page.evaluate(async () => {
