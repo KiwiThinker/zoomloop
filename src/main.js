@@ -160,8 +160,13 @@ function frameBuildCamera() {
   const portrait = camera.aspect < 0.8;
   V.goal = null;
   controls.target.copy(c);
-  camera.position.copy(c).add(new THREE.Vector3(0.45, 1.0, 0.8).normalize().multiplyScalar(size * (portrait ? 1.8 : 1.15)));
+  camera.position.copy(c).add(new THREE.Vector3(0.45, 1.0, 0.8).normalize().multiplyScalar(size * (portrait ? 1.8 : 1.3)));
   if (portrait) { controls.target.z += size * 0.15; camera.position.z += size * 0.15; }
+  else {
+    // Shift the track upward so the bottom builder panel doesn't cover the start of the track.
+    const shift = new THREE.Vector3(V.top ? 0 : 0.45, 0, V.top ? 1 : 0.8).normalize().multiplyScalar(size * 0.19);
+    controls.target.add(shift); camera.position.add(shift);
+  }
   if (V.top) { const d = camera.position.distanceTo(controls.target); camera.position.set(controls.target.x, controls.target.y + d, controls.target.z + 0.01); }
   camera.lookAt(controls.target);
   updateFog();
