@@ -146,9 +146,11 @@ async function run(w, h, tag, mobile) {
     else if (down) await page.keyboard.down(dir < 0 ? 'ArrowLeft' : 'ArrowRight'); else await page.keyboard.up(dir < 0 ? 'ArrowLeft' : 'ArrowRight');
   };
   await gas(true);
-  await steer(-1, true); await page.waitForTimeout(600); await steer(-1, false);
+  // hold each steer for a fixed amount of game time (wall-clock waits were flaky under slow software rendering)
+  const holdGame = async (sec) => { const t0 = await page.evaluate(() => window.__zl.race.time); for (let k = 0; k < 200; k++) { if ((await page.evaluate(() => window.__zl.race.time)) - t0 >= sec) break; await page.waitForTimeout(25); } };
+  await steer(-1, true); await holdGame(0.5); await steer(-1, false);
   const latL = (await cars())[0].lat;
-  await steer(1, true); await page.waitForTimeout(500); await steer(1, false);
+  await steer(1, true); await holdGame(0.45); await steer(1, false);
   const latR = (await cars())[0].lat;
   await gas(false);
   console.log(T(`steer lat0=${lat0.toFixed(2)} left=${latL.toFixed(2)} right=${latR.toFixed(2)}`));
